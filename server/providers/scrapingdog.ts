@@ -1,20 +1,24 @@
 import type {
   BusinessLead,
+  BusinessPhoto,
+  BusinessPhotoCategory,
   HiringOpportunity,
   JobEmploymentType,
   JobListing,
   JobWorkMode,
   ProviderId,
 } from '../../src/types/domain.ts';
+import { fetchWithRetry, resolveLocationCoordinates, sleepAbortable } from './bulk.ts';
 import {
   canConsumeQuota,
+  deterministicDocId,
   getCachedResult,
   getEffectiveProviderKey,
   isProviderConfigured,
   isProviderEnabled,
+  isSafePublicUrl,
   parseCredentialFormat,
   recordProviderUsage,
-  sanitizeLeadId,
   setCachedResult,
 } from './types.ts';
 
@@ -30,6 +34,9 @@ interface ScrapingdogMapsResult {
   address?: string;
   phone?: string;
   website?: string;
+  thumbnail?: string;
+  photo?: string;
+  image?: string;
   google_maps_url?: string;
   open_state?: string;
   hours?: string | string[];
@@ -81,6 +88,8 @@ interface ScrapingdogLinkedInJobResult {
   salary?: string;
 }
 
+const MAPS_PAGE_OFFSETS = [0, 20, 40, 60, 80, 100] as const;
+
 function getCountryParams(country: string): {
   countryCode: string;
   googleDomain: string;
@@ -102,7 +111,10 @@ const SCRAPINGDOG_TIMEOUT_MS = 40000;
 
 function formatProviderError(label: string, err: unknown, fallback: string): string {
   if (err instanceof Error) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError' || /timeout|aborted/i.test(err.message)) {
+    if (err.name === 'AbortError' || /cancelled by user/i.test(err.message)) {
+      return `${label} cancelled by user.`;
+    }
+    if (err.name === 'TimeoutError' || /timeout|aborted/i.test(err.message)) {
       return `${label} timed out after 40s while fetching live results. Please retry or narrow your query.`;
     }
     return err.message;
@@ -120,8 +132,17 @@ function extractConfirmedCredits(res: Response): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+function parseEstimatedTotal(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const cleaned = Number(raw.replace(/[^0-9]/g, ''));
+    if (Number.isFinite(cleaned) && cleaned > 0) return cleaned;
+  }
+  return null;
+}
+
 // ============================================================================
-// A. GOOGLE_MAPS_SEARCH_API — Business & Locality Discovery
+// A. GOOGLE_MAPS_SEARCH_API — Single Page & Documented Multi-Page Pagination
 // ============================================================================
 
 export async function searchScrapingdogMaps(params: {
@@ -132,10 +153,19 @@ export async function searchScrapingdogMaps(params: {
   locality?: string;
   category: string;
   service: string;
+  pageOffset?: number;
+  ll?: string;
+  pageToken?: string;
+  signal?: AbortSignal;
 }): Promise<{
   configured: boolean;
   enabled: boolean;
   leads: BusinessLead[];
+  rawCount: number;
+  nextPageOffset: number | null;
+  nextPageToken?: string | null;
+  estimatedTotalResults?: number | null;
+  llUsed?: string;
   error?: string;
 }> {
   if (!isProviderEnabled('google_maps_search') && !isProviderEnabled('scrapingdog')) {
@@ -143,6 +173,8 @@ export async function searchScrapingdogMaps(params: {
       configured: isProviderConfigured('google_maps_search') || isProviderConfigured('scrapingdog'),
       enabled: false,
       leads: [],
+      rawCount: 0,
+      nextPageOffset: null,
       error: 'Google Maps Search provider is disabled by admin.',
     };
   }
@@ -153,6 +185,8 @@ export async function searchScrapingdogMaps(params: {
       configured: false,
       enabled: true,
       leads: [],
+      rawCount: 0,
+      nextPageOffset: null,
       error: 'GOOGLE_MAPS_SEARCH_API is not configured. Add it in server secrets or Admin Data Sources.',
     };
   }
@@ -161,6 +195,8 @@ export async function searchScrapingdogMaps(params: {
       configured: true,
       enabled: true,
       leads: [],
+      rawCount: 0,
+      nextPageOffset: null,
       error: 'Daily quota or budget cap reached for Google Maps Search.',
     };
   }
@@ -172,35 +208,47 @@ export async function searchScrapingdogMaps(params: {
   // Branch 1: Official Google Places API (New) if secret is AIza...
   if (cred.mode === 'google_official') {
     try {
-      const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': cred.apiKey,
-          'X-Goog-FieldMask':
-            'places.id,places.displayName,places.formattedAddress,places.websiteUri,places.nationalPhoneNumber,places.googleMapsUri,places.rating,places.userRatingCount,places.primaryTypeDisplayName,places.location',
+      const bodyPayload: Record<string, any> = {
+        textQuery: fullQuery,
+        maxResultCount: 20,
+      };
+      if (params.pageToken) {
+        bodyPayload.pageToken = params.pageToken;
+      }
+      const res = await fetchWithRetry(
+        'https://places.googleapis.com/v1/places:searchText',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': cred.apiKey,
+            'X-Goog-FieldMask':
+              'nextPageToken,places.id,places.displayName,places.formattedAddress,places.websiteUri,places.nationalPhoneNumber,places.googleMapsUri,places.rating,places.userRatingCount,places.primaryTypeDisplayName,places.location',
+          },
+          body: JSON.stringify(bodyPayload),
         },
-        body: JSON.stringify({ textQuery: fullQuery, maxResultCount: 20 }),
-        signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS),
-      });
+        { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'Google Maps Places Search' }
+      );
       if (!res.ok) {
         const text = await res.text();
         const msg = `Google Maps Places Search HTTP ${res.status}: ${text.slice(0, 160)}`;
         recordProviderUsage(resolvedFrom, false, 0, msg, { endpoint: 'places:searchText' });
-        return { configured: true, enabled: true, leads: [], error: msg };
+        return { configured: true, enabled: true, leads: [], rawCount: 0, nextPageOffset: null, error: msg };
       }
-      const data = (await res.json()) as { places?: any[] };
+      const data = (await res.json()) as { places?: any[]; nextPageToken?: string };
       recordProviderUsage(resolvedFrom, true, 5, undefined, {
         endpoint: 'places:searchText',
         confirmedRemainingCredits: extractConfirmedCredits(res),
       });
       const now = new Date().toISOString();
-      const leads: BusinessLead[] = (data.places || []).map((p, idx) => {
+      const rawPlaces = Array.isArray(data.places) ? data.places : [];
+      const leads: BusinessLead[] = rawPlaces.map((p, idx) => {
         const website = p.websiteUri ? String(p.websiteUri).slice(0, 390) : undefined;
         const phone = p.nationalPhoneNumber ? String(p.nationalPhoneNumber).slice(0, 55) : undefined;
         const hasWebsite = Boolean(website);
+        const seed = p.id || `${p.displayName?.text || ''}_${p.formattedAddress || idx}`;
         return {
-          id: sanitizeLeadId('gm_search', p.id, idx),
+          id: deterministicDocId('gm_search', String(seed)),
           businessName: String(p.displayName?.text || 'Unnamed Business').slice(0, 190),
           category: String(p.primaryTypeDisplayName?.text || params.category || 'Business').slice(0, 95),
           location: `${localityPart}${params.city}${params.state ? `, ${params.state}` : ''}`.slice(0, 190),
@@ -237,15 +285,27 @@ export async function searchScrapingdogMaps(params: {
           lastVerifiedAt: now,
         };
       });
-      return { configured: true, enabled: true, leads };
+      return {
+        configured: true,
+        enabled: true,
+        leads,
+        rawCount: rawPlaces.length,
+        nextPageOffset: null,
+        nextPageToken: data.nextPageToken || null,
+      };
     } catch (err) {
       const msg = formatProviderError('Google Maps Search', err, 'Google Maps Search request failed');
       recordProviderUsage(resolvedFrom, false, 0, msg, { endpoint: 'places:searchText' });
-      return { configured: true, enabled: true, leads: [], error: msg };
+      return { configured: true, enabled: true, leads: [], rawCount: 0, nextPageOffset: null, error: msg };
     }
   }
 
-  // Branch 2: Scrapingdog Google Maps endpoint (default)
+  // Branch 2: Scrapingdog Google Maps endpoint (supports page offsets 0, 20, 40, 60, 80, 100 + ll coordinates)
+  const pageOffset = Math.max(0, Math.min(100, Number(params.pageOffset) || 0));
+  const ll =
+    params.ll ||
+    (await resolveLocationCoordinates(params.city, params.state, params.country, params.locality, params.signal));
+
   const { countryCode, googleDomain } = getCountryParams(params.country);
   const endpointBase = cred.baseUrl || 'https://api.scrapingdog.com/google_maps';
   const url = new URL(endpointBase);
@@ -254,28 +314,54 @@ export async function searchScrapingdogMaps(params: {
   url.searchParams.set('country', countryCode);
   url.searchParams.set('domain', googleDomain);
   url.searchParams.set('language', 'en');
+  if (ll) {
+    url.searchParams.set('ll', ll);
+  }
+  url.searchParams.set('page', String(pageOffset));
 
   try {
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS) });
+    const res = await fetchWithRetry(
+      url.toString(),
+      {},
+      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'Google Maps Search' }
+    );
     if (!res.ok) {
       const text = await res.text();
       const msg = `Google Maps Search HTTP ${res.status}: ${text.slice(0, 160)}`;
       recordProviderUsage(resolvedFrom, false, 0, msg, { endpoint: 'google_maps' });
-      return { configured: true, enabled: true, leads: [], error: msg };
+      return {
+        configured: true,
+        enabled: true,
+        leads: [],
+        rawCount: 0,
+        nextPageOffset: null,
+        llUsed: ll,
+        error: msg,
+      };
     }
     const data = (await res.json()) as {
       search_results?: ScrapingdogMapsResult[];
       local_results?: ScrapingdogMapsResult[];
+      search_information?: { total_results?: number | string };
       message?: string;
     };
     if (data.message && !data.search_results && !data.local_results) {
       recordProviderUsage(resolvedFrom, false, 0, data.message, { endpoint: 'google_maps' });
-      return { configured: true, enabled: true, leads: [], error: data.message };
+      return {
+        configured: true,
+        enabled: true,
+        leads: [],
+        rawCount: 0,
+        nextPageOffset: null,
+        llUsed: ll,
+        error: data.message,
+      };
     }
     recordProviderUsage(resolvedFrom, true, 5, undefined, {
       endpoint: 'google_maps',
       confirmedRemainingCredits: extractConfirmedCredits(res),
     });
+
     const now = new Date().toISOString();
     const raw = Array.isArray(data.search_results)
       ? data.search_results
@@ -283,7 +369,7 @@ export async function searchScrapingdogMaps(params: {
         ? data.local_results
         : [];
 
-    const leads: BusinessLead[] = raw.slice(0, 20).map((item, idx) => {
+    const leads: BusinessLead[] = raw.map((item, idx) => {
       const hasWebsite = Boolean(item.website && item.website.trim().length > 0);
       const baseScore = computeInitialHeuristicScore({
         hasWebsite,
@@ -294,8 +380,17 @@ export async function searchScrapingdogMaps(params: {
       const fallbackMapsUrl = item.place_id
         ? `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(item.place_id)}`
         : undefined;
+      const uniqueSeed =
+        item.place_id ||
+        item.data_id ||
+        item.ludocid ||
+        `${item.title || 'biz'}_${item.address || ''}_${params.city}_${pageOffset}_${idx}`;
+
+      const rawThumb = item.thumbnail || item.photo || item.image;
+      const safeThumb = rawThumb && isSafePublicUrl(rawThumb) ? String(rawThumb).slice(0, 600) : undefined;
+
       return {
-        id: sanitizeLeadId('gm_maps', item.place_id || item.data_id, idx),
+        id: deterministicDocId('gm_maps', String(uniqueSeed)),
         businessName: (item.title || 'Unnamed Business').slice(0, 190),
         category: (item.type || item.types?.[0] || params.category || 'Business').slice(0, 95),
         location: `${localityPart}${params.city}${params.state ? `, ${params.state}` : ''}`.slice(0, 190),
@@ -310,6 +405,7 @@ export async function searchScrapingdogMaps(params: {
         sourceUrl: (item.google_maps_url || fallbackMapsUrl || '').slice(0, 590) || undefined,
         providerId: (item.place_id || item.data_id) ? String(item.place_id || item.data_id).slice(0, 130) : undefined,
         dataId: item.data_id ? String(item.data_id).slice(0, 140) : undefined,
+        mainPhoto: safeThumb,
         latitude: item.gps_coordinates?.latitude,
         longitude: item.gps_coordinates?.longitude,
         rating: item.rating,
@@ -330,12 +426,196 @@ export async function searchScrapingdogMaps(params: {
       };
     });
 
-    return { configured: true, enabled: true, leads };
+    const nextOffsetCandidate = pageOffset + 20;
+    const nextPageOffset = raw.length > 0 && nextOffsetCandidate <= 100 ? nextOffsetCandidate : null;
+
+    return {
+      configured: true,
+      enabled: true,
+      leads,
+      rawCount: raw.length,
+      nextPageOffset,
+      estimatedTotalResults: parseEstimatedTotal(data.search_information?.total_results),
+      llUsed: ll,
+    };
   } catch (err) {
     const msg = formatProviderError('Google Maps Search', err, 'Google Maps Search request failed');
     recordProviderUsage(resolvedFrom, false, 0, msg, { endpoint: 'google_maps' });
-    return { configured: true, enabled: true, leads: [], error: msg };
+    return {
+      configured: true,
+      enabled: true,
+      leads: [],
+      rawCount: 0,
+      nextPageOffset: null,
+      llUsed: ll,
+      error: msg,
+    };
   }
+}
+
+export async function searchScrapingdogMapsPaginated(params: {
+  query: string;
+  country: string;
+  city: string;
+  state?: string;
+  locality?: string;
+  category: string;
+  service: string;
+  targetCount: number;
+  startOffset?: number;
+  startPageToken?: string | null;
+  maxPages?: number;
+  signal?: AbortSignal;
+  onPageFetched?: (info: {
+    pageOffset: number;
+    leadsOnPage: number;
+    cumulativeUnique: number;
+    pagesFetched: number;
+  }) => void;
+}): Promise<{
+  configured: boolean;
+  enabled: boolean;
+  leads: BusinessLead[];
+  rawCount: number;
+  pagesFetched: number;
+  requestsSent: number;
+  failedRequests: number;
+  estimatedCredits: number;
+  estimatedTotalResults: number | null;
+  nextOffset: number | null;
+  nextPageToken: string | null;
+  exhausted: boolean;
+  llUsed?: string;
+  errors: string[];
+}> {
+  const maxPages = Math.min(MAPS_PAGE_OFFSETS.length, Math.max(1, params.maxPages ?? MAPS_PAGE_OFFSETS.length));
+  const ll = await resolveLocationCoordinates(
+    params.city,
+    params.state,
+    params.country,
+    params.locality,
+    params.signal
+  );
+
+  const collected: BusinessLead[] = [];
+  const seenKeys = new Set<string>();
+  let rawCount = 0;
+  let pagesFetched = 0;
+  let requestsSent = 0;
+  let failedRequests = 0;
+  let estimatedTotalResults: number | null = null;
+  let currentOffset: number | null = params.startOffset ?? 0;
+  let currentToken: string | null = params.startPageToken ?? null;
+  let exhausted = false;
+  const errors: string[] = [];
+  let configured = true;
+  let enabled = true;
+
+  for (let p = 0; p < maxPages; p++) {
+    if (params.signal?.aborted) break;
+    if (collected.length >= params.targetCount) break;
+    if (currentOffset === null && !currentToken) {
+      exhausted = true;
+      break;
+    }
+
+    requestsSent += 1;
+    const pageRes = await searchScrapingdogMaps({
+      query: params.query,
+      country: params.country,
+      city: params.city,
+      state: params.state,
+      locality: params.locality,
+      category: params.category,
+      service: params.service,
+      pageOffset: currentOffset ?? 0,
+      ll,
+      pageToken: currentToken || undefined,
+      signal: params.signal,
+    });
+
+    configured = pageRes.configured;
+    enabled = pageRes.enabled;
+
+    if (!pageRes.configured || !pageRes.enabled) {
+      if (pageRes.error) errors.push(pageRes.error);
+      failedRequests += 1;
+      exhausted = true;
+      break;
+    }
+
+    if (pageRes.error) {
+      failedRequests += 1;
+      errors.push(pageRes.error);
+      break;
+    }
+
+    pagesFetched += 1;
+    rawCount += pageRes.rawCount;
+    if (pageRes.estimatedTotalResults && !estimatedTotalResults) {
+      estimatedTotalResults = pageRes.estimatedTotalResults;
+    }
+
+    let newOnThisPage = 0;
+    for (const lead of pageRes.leads) {
+      const k =
+        lead.providerId ||
+        lead.dataId ||
+        `${lead.businessName.toLowerCase()}::${(lead.address || '').toLowerCase()}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      collected.push(lead);
+      newOnThisPage += 1;
+    }
+
+    params.onPageFetched?.({
+      pageOffset: currentOffset ?? 0,
+      leadsOnPage: pageRes.leads.length,
+      cumulativeUnique: collected.length,
+      pagesFetched,
+    });
+
+    // Stop if provider returned empty page or repeated identical items
+    if (pageRes.rawCount === 0 || newOnThisPage === 0) {
+      currentOffset = null;
+      currentToken = null;
+      exhausted = true;
+      break;
+    }
+
+    if (pageRes.nextPageToken) {
+      currentToken = pageRes.nextPageToken;
+      currentOffset = null;
+    } else if (pageRes.nextPageOffset !== null && pageRes.nextPageOffset <= 100) {
+      currentOffset = pageRes.nextPageOffset;
+      currentToken = null;
+    } else {
+      currentOffset = null;
+      currentToken = null;
+      exhausted = true;
+      break;
+    }
+
+    if (collected.length >= params.targetCount) break;
+    await sleepAbortable(250, params.signal);
+  }
+
+  return {
+    configured,
+    enabled,
+    leads: collected,
+    rawCount,
+    pagesFetched,
+    requestsSent,
+    failedRequests,
+    estimatedCredits: pagesFetched * 5,
+    estimatedTotalResults,
+    nextOffset: currentOffset,
+    nextPageToken: currentToken,
+    exhausted,
+    llUsed: ll,
+    errors,
+  };
 }
 
 // ============================================================================
@@ -411,14 +691,17 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
       };
     }
     try {
-      const res = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
-        headers: {
-          'X-Goog-Api-Key': cred.apiKey,
-          'X-Goog-FieldMask':
-            'id,displayName,formattedAddress,nationalPhoneNumber,internationalPhoneNumber,websiteUri,googleMapsUri,primaryTypeDisplayName,regularOpeningHours,rating,userRatingCount,location',
+      const res = await fetchWithRetry(
+        `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
+        {
+          headers: {
+            'X-Goog-Api-Key': cred.apiKey,
+            'X-Goog-FieldMask':
+              'id,displayName,formattedAddress,nationalPhoneNumber,internationalPhoneNumber,websiteUri,googleMapsUri,primaryTypeDisplayName,regularOpeningHours,rating,userRatingCount,location',
+          },
         },
-        signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS),
-      });
+        { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 1, label: 'Google Places' }
+      );
       if (!res.ok) {
         const text = await res.text();
         const msg = `Google Places API HTTP ${res.status}: ${text.slice(0, 160)}`;
@@ -460,14 +743,31 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
     }
   }
 
-  // Branch 2: Scrapingdog /google_maps/places
+  // Branch 2: Scrapingdog /google_maps/places (resolve data_id/place_id via Maps Search if missing)
+  let resolvedDataId = params.dataId;
+  let resolvedProviderId = params.providerId;
+  if (!resolvedDataId && !resolvedProviderId && params.businessName) {
+    const lookup = await searchScrapingdogMaps({
+      query: params.businessName,
+      country: params.country || 'India',
+      city: params.city || 'Jaipur',
+      category: 'Business',
+      service: '',
+    });
+    const matched = lookup.leads[0];
+    if (matched) {
+      resolvedDataId = matched.dataId;
+      resolvedProviderId = matched.providerId;
+    }
+  }
+
   const { countryCode } = getCountryParams(params.country || 'India');
   const url = new URL(cred.baseUrl || 'https://api.scrapingdog.com/google_maps/places');
   url.searchParams.set('api_key', cred.apiKey);
-  if (params.dataId) {
-    url.searchParams.set('data_id', params.dataId);
-  } else if (params.providerId) {
-    url.searchParams.set('place_id', params.providerId);
+  if (resolvedDataId) {
+    url.searchParams.set('data_id', resolvedDataId);
+  } else if (resolvedProviderId) {
+    url.searchParams.set('place_id', resolvedProviderId);
   } else {
     return {
       configured: true,
@@ -480,7 +780,11 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
   url.searchParams.set('country', countryCode);
 
   try {
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS) });
+    const res = await fetchWithRetry(
+      url.toString(),
+      {},
+      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 1, label: 'Google Maps Places' }
+    );
     if (!res.ok) {
       const text = await res.text();
       const msg = `Google Maps Places HTTP ${res.status}: ${text.slice(0, 160)}`;
@@ -508,6 +812,12 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
           ? [place.open_state]
           : undefined;
 
+    const placeThumbRaw = place.thumbnail || place.photo || place.image;
+    const placeThumb =
+      placeThumbRaw && isSafePublicUrl(String(placeThumbRaw))
+        ? String(placeThumbRaw).slice(0, 600)
+        : undefined;
+
     const enriched: Partial<BusinessLead> = {
       businessName: place.title || params.businessName,
       address: place.address || undefined,
@@ -516,6 +826,9 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
       hasWebsite: Boolean(place.website),
       sourceUrl: place.google_maps_url || place.link || undefined,
       category: place.type || (Array.isArray(place.types) ? place.types[0] : undefined),
+      dataId: place.data_id ? String(place.data_id).slice(0, 140) : resolvedDataId,
+      providerId: place.place_id ? String(place.place_id).slice(0, 130) : resolvedProviderId,
+      mainPhoto: placeThumb,
       openingHours,
       rating: typeof place.rating === 'number' ? place.rating : undefined,
       reviewCount: typeof place.reviews === 'number' ? place.reviews : undefined,
@@ -536,6 +849,345 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
 }
 
 // ============================================================================
+// B2. GOOGLE_MAPS_PHOTOS_API — On-Demand & Paginated Place Photos Adapter
+// ============================================================================
+
+export interface GoogleMapsPhotosResponse {
+  configured: boolean;
+  enabled: boolean;
+  cached: boolean;
+  dataId: string;
+  photos: BusinessPhoto[];
+  categories: BusinessPhotoCategory[];
+  totalPhotos: number | null;
+  nextPageToken: string | null;
+  requestsSent: number;
+  estimatedCredits: number;
+  error?: string;
+}
+
+const inFlightPhotoRequests = new Map<string, Promise<GoogleMapsPhotosResponse>>();
+
+export async function fetchGoogleMapsPhotos(params: {
+  dataId: string;
+  categoryId?: string;
+  nextPageToken?: string;
+  language?: string;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}): Promise<GoogleMapsPhotosResponse> {
+  const cleanDataId = String(params.dataId || '').trim().slice(0, 180);
+  const cleanCategoryId = params.categoryId ? String(params.categoryId).trim().slice(0, 160) : '';
+  const cleanPageToken = params.nextPageToken ? String(params.nextPageToken).trim().slice(0, 1000) : '';
+  const cleanLang = (params.language || 'en').replace(/[^a-zA-Z-]/g, '').slice(0, 10) || 'en';
+
+  if (!cleanDataId) {
+    return {
+      configured: isProviderConfigured('google_maps_photos'),
+      enabled: isProviderEnabled('google_maps_photos'),
+      cached: false,
+      dataId: '',
+      photos: [],
+      categories: [],
+      totalPhotos: null,
+      nextPageToken: null,
+      requestsSent: 0,
+      estimatedCredits: 0,
+      error: 'Missing place data_id. Enrich the business with Places API first to obtain a valid data_id.',
+    };
+  }
+
+  if (!isProviderEnabled('google_maps_photos')) {
+    return {
+      configured: isProviderConfigured('google_maps_photos'),
+      enabled: false,
+      cached: false,
+      dataId: cleanDataId,
+      photos: [],
+      categories: [],
+      totalPhotos: null,
+      nextPageToken: null,
+      requestsSent: 0,
+      estimatedCredits: 0,
+      error: 'Google Maps Photos API is disabled by admin.',
+    };
+  }
+
+  const cacheKey = `gm_photos:${cleanDataId}:${cleanCategoryId || 'all'}:${cleanPageToken || 'first'}:${cleanLang}`;
+  if (!params.forceRefresh) {
+    const cached = getCachedResult<GoogleMapsPhotosResponse>(cacheKey);
+    if (cached) {
+      return { ...cached, cached: true, requestsSent: 0, estimatedCredits: 0 };
+    }
+    const pending = inFlightPhotoRequests.get(cacheKey);
+    if (pending) {
+      return pending;
+    }
+  }
+
+  const { key: rawKey } = getEffectiveProviderKey('google_maps_photos', [
+    'google_maps_places',
+    'google_maps_search',
+    'scrapingdog',
+  ]);
+
+  if (!rawKey) {
+    return {
+      configured: false,
+      enabled: true,
+      cached: false,
+      dataId: cleanDataId,
+      photos: [],
+      categories: [],
+      totalPhotos: null,
+      nextPageToken: null,
+      requestsSent: 0,
+      estimatedCredits: 0,
+      error: 'GOOGLE_MAPS_PHOTOS_API is not configured. Add it in server secrets or Admin Data Sources.',
+    };
+  }
+
+  if (!canConsumeQuota('google_maps_photos')) {
+    return {
+      configured: true,
+      enabled: true,
+      cached: false,
+      dataId: cleanDataId,
+      photos: [],
+      categories: [],
+      totalPhotos: null,
+      nextPageToken: null,
+      requestsSent: 0,
+      estimatedCredits: 0,
+      error: 'Daily quota or budget cap reached for Google Maps Photos API.',
+    };
+  }
+
+  const cred = parseCredentialFormat(rawKey);
+  const endpointUrl = new URL(cred.baseUrl || 'https://api.scrapingdog.com/google_maps/photos');
+  endpointUrl.searchParams.set('api_key', cred.apiKey);
+  endpointUrl.searchParams.set('data_id', cleanDataId);
+  endpointUrl.searchParams.set('language', cleanLang);
+  if (cleanCategoryId) {
+    endpointUrl.searchParams.set('category_id', cleanCategoryId);
+  }
+  if (cleanPageToken) {
+    endpointUrl.searchParams.set('next_page_token', cleanPageToken);
+  }
+
+  const runRequest = async (): Promise<GoogleMapsPhotosResponse> => {
+    try {
+      const res = await fetchWithRetry(
+        endpointUrl.toString(),
+        {},
+        {
+          timeoutMs: SCRAPINGDOG_TIMEOUT_MS,
+          maxRetries: 2,
+          signal: params.signal,
+          label: 'Google Maps Photos API',
+        }
+      );
+
+      if (!res.ok) {
+        const text = await res.text();
+        const safeText = text.replace(/api_key=[^&\s"']+/gi, 'api_key=[REDACTED]').slice(0, 160);
+        const msg =
+          res.status === 401 || res.status === 403
+            ? `Google Maps Photos API authorization failed (HTTP ${res.status}). Check GOOGLE_MAPS_PHOTOS_API.`
+            : res.status === 429
+              ? 'Google Maps Photos API rate limit reached. Please retry shortly.'
+              : `Google Maps Photos HTTP ${res.status}: ${safeText}`;
+        recordProviderUsage('google_maps_photos', false, 0, msg, { endpoint: 'google_maps/photos' });
+        return {
+          configured: true,
+          enabled: true,
+          cached: false,
+          dataId: cleanDataId,
+          photos: [],
+          categories: [],
+          totalPhotos: null,
+          nextPageToken: null,
+          requestsSent: 1,
+          estimatedCredits: 0,
+          error: msg,
+        };
+      }
+
+      const data = (await res.json()) as {
+        total_photos?: number | string;
+        photos_count?: number | string;
+        categories?: Array<{ category_id?: string; id?: string; name?: string; title?: string; count?: number }>;
+        topics?: Array<{ category_id?: string; id?: string; name?: string; title?: string; count?: number }>;
+        photos?: Array<Record<string, any>>;
+        photos_results?: Array<Record<string, any>>;
+        images?: Array<Record<string, any>>;
+        next_page_token?: string;
+        nextPageToken?: string;
+        scrapingdog_pagination?: { next_page_token?: string; next?: string };
+        serpapi_pagination?: { next_page_token?: string };
+        pagination?: { next_page_token?: string };
+        message?: string;
+        error?: string;
+      };
+
+      const rawPhotosList = Array.isArray(data.photos)
+        ? data.photos
+        : Array.isArray(data.photos_results)
+          ? data.photos_results
+          : Array.isArray(data.images)
+            ? data.images
+            : [];
+
+      if ((data.message || data.error) && rawPhotosList.length === 0) {
+        const errText = String(data.message || data.error).slice(0, 200);
+        // "No photos found" is an empty result rather than a fatal crash, but surface cleanly
+        const isNoPhotos = /no photos|not found|empty/i.test(errText);
+        recordProviderUsage('google_maps_photos', isNoPhotos, isNoPhotos ? 5 : 0, isNoPhotos ? undefined : errText, {
+          endpoint: 'google_maps/photos',
+          confirmedRemainingCredits: extractConfirmedCredits(res),
+        });
+        return {
+          configured: true,
+          enabled: true,
+          cached: false,
+          dataId: cleanDataId,
+          photos: [],
+          categories: [],
+          totalPhotos: 0,
+          nextPageToken: null,
+          requestsSent: 1,
+          estimatedCredits: isNoPhotos ? 5 : 0,
+          error: isNoPhotos ? undefined : errText,
+        };
+      }
+
+      recordProviderUsage('google_maps_photos', true, 5, undefined, {
+        endpoint: 'google_maps/photos',
+        confirmedRemainingCredits: extractConfirmedCredits(res),
+      });
+
+      const seenUrls = new Set<string>();
+      const photos: BusinessPhoto[] = [];
+
+      for (let idx = 0; idx < rawPhotosList.length; idx++) {
+        const p = rawPhotosList[idx];
+        if (!p || typeof p !== 'object') continue;
+        const candidateImage = p.image || p.original || p.url || p.photo_url || p.thumbnail;
+        const candidateThumb = p.thumbnail || p.small_image || candidateImage;
+        if (!candidateImage || typeof candidateImage !== 'string' || !isSafePublicUrl(candidateImage)) {
+          continue;
+        }
+        const safeImg = candidateImage.trim().slice(0, 1000);
+        if (seenUrls.has(safeImg)) continue;
+        seenUrls.add(safeImg);
+
+        const safeThumb =
+          typeof candidateThumb === 'string' && isSafePublicUrl(candidateThumb)
+            ? candidateThumb.trim().slice(0, 1000)
+            : safeImg;
+
+        const submittedByRaw =
+          typeof p.submitted_by === 'string'
+            ? p.submitted_by
+            : typeof p.user?.name === 'string'
+              ? p.user.name
+              : typeof p.author === 'string'
+                ? p.author
+                : undefined;
+
+        const photoIdRaw = p.photo_id || p.id || `${cleanDataId}_${idx}_${safeImg.slice(-18)}`;
+        photos.push({
+          id: deterministicDocId('gm_photo', String(photoIdRaw)),
+          imageUrl: safeImg,
+          thumbnailUrl: safeThumb,
+          caption: p.caption || p.title ? String(p.caption || p.title).slice(0, 220) : undefined,
+          category: p.category || p.category_name ? String(p.category || p.category_name).slice(0, 80) : undefined,
+          submittedBy: submittedByRaw ? submittedByRaw.slice(0, 120) : undefined,
+          date: p.date ? String(p.date).slice(0, 60) : undefined,
+          attribution: submittedByRaw ? `Photo by ${submittedByRaw.slice(0, 90)} · Google Maps` : 'Google Maps',
+        });
+      }
+
+      const rawCats = Array.isArray(data.categories)
+        ? data.categories
+        : Array.isArray(data.topics)
+          ? data.topics
+          : [];
+      const categories: BusinessPhotoCategory[] = rawCats
+        .filter((c) => c && (c.category_id || c.id) && (c.name || c.title))
+        .map((c) => ({
+          categoryId: String(c.category_id || c.id).slice(0, 160),
+          name: String(c.name || c.title).slice(0, 80),
+          count: typeof c.count === 'number' ? c.count : undefined,
+        }))
+        .slice(0, 16);
+
+      let tokenFromNextUrl: string | null = null;
+      if (data.scrapingdog_pagination?.next) {
+        try {
+          tokenFromNextUrl = new URL(data.scrapingdog_pagination.next).searchParams.get('next_page_token');
+        } catch {
+          tokenFromNextUrl = null;
+        }
+      }
+
+      const extractedNextToken =
+        data.next_page_token ||
+        data.scrapingdog_pagination?.next_page_token ||
+        data.serpapi_pagination?.next_page_token ||
+        data.pagination?.next_page_token ||
+        data.nextPageToken ||
+        tokenFromNextUrl ||
+        null;
+
+      const parsedTotal = parseEstimatedTotal(data.total_photos ?? data.photos_count);
+
+      const responsePayload: GoogleMapsPhotosResponse = {
+        configured: true,
+        enabled: true,
+        cached: false,
+        dataId: cleanDataId,
+        photos,
+        categories,
+        totalPhotos: parsedTotal ?? (photos.length > 0 ? photos.length : 0),
+        nextPageToken: extractedNextToken ? String(extractedNextToken) : null,
+        requestsSent: 1,
+        estimatedCredits: 5,
+      };
+
+      // Cache photo metadata for 30 minutes (refs may expire after longer durations; refresh supported)
+      setCachedResult(cacheKey, responsePayload, 30 * 60 * 1000);
+      return responsePayload;
+    } catch (err) {
+      const rawMsg = formatProviderError('Google Maps Photos API', err, 'Google Maps Photos request failed');
+      const msg = rawMsg.replace(/api_key=[^&\s"']+/gi, 'api_key=[REDACTED]');
+      recordProviderUsage('google_maps_photos', false, 0, msg, { endpoint: 'google_maps/photos' });
+      return {
+        configured: true,
+        enabled: true,
+        cached: false,
+        dataId: cleanDataId,
+        photos: [],
+        categories: [],
+        totalPhotos: null,
+        nextPageToken: null,
+        requestsSent: 1,
+        estimatedCredits: 0,
+        error: msg,
+      };
+    } finally {
+      inFlightPhotoRequests.delete(cacheKey);
+    }
+  };
+
+  const promise = runRequest();
+  if (!params.forceRefresh) {
+    inFlightPhotoRequests.set(cacheKey, promise);
+  }
+  return promise;
+}
+
+// ============================================================================
 // PRESERVED EXISTING GOOGLE SEARCH SCRAPER (Reused for Scholarship Discovery)
 // ============================================================================
 
@@ -543,10 +1195,13 @@ export async function searchScrapingdogGoogle(params: {
   query: string;
   country: string;
   page?: number;
+  signal?: AbortSignal;
 }): Promise<{
   configured: boolean;
   enabled: boolean;
   results: ScrapingdogGoogleResult[];
+  rawCount: number;
+  estimatedTotalResults?: number | null;
   error?: string;
 }> {
   if (!isProviderEnabled('scrapingdog')) {
@@ -554,6 +1209,7 @@ export async function searchScrapingdogGoogle(params: {
       configured: isProviderConfigured('scrapingdog'),
       enabled: false,
       results: [],
+      rawCount: 0,
       error: 'Scrapingdog Google Search provider is disabled.',
     };
   }
@@ -563,6 +1219,7 @@ export async function searchScrapingdogGoogle(params: {
       configured: false,
       enabled: true,
       results: [],
+      rawCount: 0,
       error: 'SCRAPINGDOG_API_KEY is not configured.',
     };
   }
@@ -571,6 +1228,7 @@ export async function searchScrapingdogGoogle(params: {
       configured: true,
       enabled: true,
       results: [],
+      rawCount: 0,
       error: 'Daily Scrapingdog quota or budget cap reached.',
     };
   }
@@ -585,36 +1243,47 @@ export async function searchScrapingdogGoogle(params: {
   url.searchParams.set('page', String(params.page ?? 0));
 
   try {
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS) });
+    const res = await fetchWithRetry(
+      url.toString(),
+      {},
+      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'Scrapingdog Google Search' }
+    );
     if (!res.ok) {
       const text = await res.text();
       const msg = `Scrapingdog Search HTTP ${res.status}: ${text.slice(0, 160)}`;
       recordProviderUsage('scrapingdog', false, 0, msg, { endpoint: 'google' });
-      return { configured: true, enabled: true, results: [], error: msg };
+      return { configured: true, enabled: true, results: [], rawCount: 0, error: msg };
     }
-    const data = (await res.json()) as { organic_results?: ScrapingdogGoogleResult[]; message?: string };
+    const data = (await res.json()) as {
+      organic_results?: ScrapingdogGoogleResult[];
+      search_information?: { total_results?: number | string };
+      message?: string;
+    };
     if (data.message && !data.organic_results) {
       recordProviderUsage('scrapingdog', false, 0, data.message, { endpoint: 'google' });
-      return { configured: true, enabled: true, results: [], error: data.message };
+      return { configured: true, enabled: true, results: [], rawCount: 0, error: data.message };
     }
     recordProviderUsage('scrapingdog', true, 5, undefined, {
       endpoint: 'google',
       confirmedRemainingCredits: extractConfirmedCredits(res),
     });
+    const list = Array.isArray(data.organic_results) ? data.organic_results : [];
     return {
       configured: true,
       enabled: true,
-      results: Array.isArray(data.organic_results) ? data.organic_results : [],
+      results: list,
+      rawCount: list.length,
+      estimatedTotalResults: parseEstimatedTotal(data.search_information?.total_results),
     };
   } catch (err) {
     const msg = formatProviderError('Scrapingdog Google Search', err, 'Scrapingdog Search failed');
     recordProviderUsage('scrapingdog', false, 0, msg, { endpoint: 'google' });
-    return { configured: true, enabled: true, results: [], error: msg };
+    return { configured: true, enabled: true, results: [], rawCount: 0, error: msg };
   }
 }
 
 // ============================================================================
-// C. GOOGLE_JOBS_API — Unified Job Discovery Adapter
+// C. GOOGLE_JOBS_API — Token-Paginated Job Discovery Adapter
 // ============================================================================
 
 function normalizeEmploymentType(raw: string): JobEmploymentType {
@@ -653,10 +1322,15 @@ export async function searchGoogleJobsUnified(params: {
   country: string;
   location?: string;
   category?: string;
+  nextPageToken?: string;
+  signal?: AbortSignal;
 }): Promise<{
   configured: boolean;
   enabled: boolean;
   jobs: JobListing[];
+  rawCount: number;
+  nextPageToken: string | null;
+  estimatedTotalResults?: number | null;
   error?: string;
 }> {
   if (!isProviderEnabled('google_jobs')) {
@@ -664,6 +1338,8 @@ export async function searchGoogleJobsUnified(params: {
       configured: isProviderConfigured('google_jobs'),
       enabled: false,
       jobs: [],
+      rawCount: 0,
+      nextPageToken: null,
       error: 'Google Jobs API is disabled by admin.',
     };
   }
@@ -673,6 +1349,8 @@ export async function searchGoogleJobsUnified(params: {
       configured: false,
       enabled: true,
       jobs: [],
+      rawCount: 0,
+      nextPageToken: null,
       error: 'GOOGLE_JOBS_API is not configured. Add it in server secrets or Admin Data Sources.',
     };
   }
@@ -681,6 +1359,8 @@ export async function searchGoogleJobsUnified(params: {
       configured: true,
       enabled: true,
       jobs: [],
+      rawCount: 0,
+      nextPageToken: null,
       error: 'Daily quota or budget cap reached for Google Jobs API.',
     };
   }
@@ -696,19 +1376,35 @@ export async function searchGoogleJobsUnified(params: {
   url.searchParams.set('country', countryCode);
   url.searchParams.set('domain', googleDomain);
   url.searchParams.set('language', 'en');
+  if (params.nextPageToken) {
+    url.searchParams.set('next_page_token', params.nextPageToken);
+  }
 
   try {
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS) });
+    const res = await fetchWithRetry(
+      url.toString(),
+      {},
+      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'Google Jobs API' }
+    );
     if (!res.ok) {
       const text = await res.text();
       const msg = `Google Jobs HTTP ${res.status}: ${text.slice(0, 160)}`;
       recordProviderUsage(trackId, false, 0, msg, { endpoint: 'google_jobs' });
-      return { configured: true, enabled: true, jobs: [], error: msg };
+      return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPageToken: null, error: msg };
     }
-    const data = (await res.json()) as { jobs_results?: ScrapingdogJobResult[]; message?: string };
+    const data = (await res.json()) as {
+      jobs_results?: ScrapingdogJobResult[];
+      next_page_token?: string;
+      nextPageToken?: string;
+      scrapingdog_pagination?: { next_page_token?: string; next?: string };
+      serpapi_pagination?: { next_page_token?: string };
+      pagination?: { next_page_token?: string };
+      search_information?: { total_results?: number | string };
+      message?: string;
+    };
     if (data.message && !data.jobs_results) {
       recordProviderUsage(trackId, false, 0, data.message, { endpoint: 'google_jobs' });
-      return { configured: true, enabled: true, jobs: [], error: data.message };
+      return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPageToken: null, error: data.message };
     }
     recordProviderUsage(trackId, true, 5, undefined, {
       endpoint: 'google_jobs',
@@ -717,17 +1413,36 @@ export async function searchGoogleJobsUnified(params: {
 
     const now = new Date().toISOString();
     const raw = Array.isArray(data.jobs_results) ? data.jobs_results : [];
+    let tokenFromNextUrl: string | null = null;
+    if (data.scrapingdog_pagination?.next) {
+      try {
+        tokenFromNextUrl = new URL(data.scrapingdog_pagination.next).searchParams.get('next_page_token');
+      } catch {
+        tokenFromNextUrl = null;
+      }
+    }
+    const extractedNextToken =
+      data.scrapingdog_pagination?.next_page_token ||
+      data.next_page_token ||
+      data.serpapi_pagination?.next_page_token ||
+      data.pagination?.next_page_token ||
+      data.nextPageToken ||
+      tokenFromNextUrl ||
+      null;
 
-    const jobs: JobListing[] = raw.slice(0, 20).map((job, idx) => {
+    const jobs: JobListing[] = raw.map((job, idx) => {
       const applyLink = job.apply_options?.[0]?.link || job.source_link || job.share_link || '';
       const originalLink = job.source_link || job.share_link || applyLink;
       const desc = (job.description || job.title || '').slice(0, 3500);
       const schedule = job.detected_extensions?.schedule_type || '';
       const requirements = (job.job_highlights || [])
         .flatMap((h) => h.items || [])
-        .slice(0, 8);
+        .slice(0, 15);
+      const seed =
+        job.job_id ||
+        `${job.title || 'job'}_${job.company_name || ''}_${job.location || ''}_${idx}`;
       return {
-        id: sanitizeLeadId('gj', job.job_id, idx),
+        id: deterministicDocId('gj', String(seed)),
         externalJobId: job.job_id ? String(job.job_id).slice(0, 120) : undefined,
         title: (job.title || 'Job Opportunity').slice(0, 220),
         company: (job.company_name || 'Company not specified').slice(0, 150),
@@ -754,26 +1469,167 @@ export async function searchGoogleJobsUnified(params: {
       };
     });
 
-    return { configured: true, enabled: true, jobs };
+    return {
+      configured: true,
+      enabled: true,
+      jobs,
+      rawCount: raw.length,
+      nextPageToken: extractedNextToken ? String(extractedNextToken) : null,
+      estimatedTotalResults: parseEstimatedTotal(data.search_information?.total_results),
+    };
   } catch (err) {
     const msg = formatProviderError('Google Jobs API', err, 'Google Jobs request failed');
     recordProviderUsage(trackId, false, 0, msg, { endpoint: 'google_jobs' });
-    return { configured: true, enabled: true, jobs: [], error: msg };
+    return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPageToken: null, error: msg };
   }
+}
+
+export async function searchGoogleJobsPaginated(params: {
+  query: string;
+  country: string;
+  location?: string;
+  category?: string;
+  targetCount: number;
+  startToken?: string | null;
+  maxPages?: number;
+  signal?: AbortSignal;
+  onPageFetched?: (info: { pageNumber: number; jobsOnPage: number; cumulativeUnique: number }) => void;
+}): Promise<{
+  configured: boolean;
+  enabled: boolean;
+  jobs: JobListing[];
+  rawCount: number;
+  pagesFetched: number;
+  requestsSent: number;
+  failedRequests: number;
+  estimatedCredits: number;
+  estimatedTotalResults: number | null;
+  nextPageToken: string | null;
+  exhausted: boolean;
+  errors: string[];
+}> {
+  const maxPages = Math.min(10, Math.max(1, params.maxPages ?? 8));
+  const collected: JobListing[] = [];
+  const seenKeys = new Set<string>();
+  const usedTokens = new Set<string>();
+
+  let currentToken: string | null = params.startToken || null;
+  let rawCount = 0;
+  let pagesFetched = 0;
+  let requestsSent = 0;
+  let failedRequests = 0;
+  let estimatedTotalResults: number | null = null;
+  let exhausted = false;
+  const errors: string[] = [];
+  let configured = true;
+  let enabled = true;
+
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+    if (params.signal?.aborted) break;
+    if (collected.length >= params.targetCount) break;
+    if (pageIdx > 0 && !currentToken) {
+      exhausted = true;
+      break;
+    }
+    if (currentToken && usedTokens.has(currentToken)) {
+      exhausted = true;
+      break;
+    }
+    if (currentToken) usedTokens.add(currentToken);
+
+    requestsSent += 1;
+    const res = await searchGoogleJobsUnified({
+      query: params.query,
+      country: params.country,
+      location: params.location,
+      category: params.category,
+      nextPageToken: currentToken || undefined,
+      signal: params.signal,
+    });
+
+    configured = res.configured;
+    enabled = res.enabled;
+
+    if (!res.configured || !res.enabled) {
+      if (res.error) errors.push(res.error);
+      failedRequests += 1;
+      exhausted = true;
+      break;
+    }
+    if (res.error) {
+      failedRequests += 1;
+      errors.push(res.error);
+      break;
+    }
+
+    pagesFetched += 1;
+    rawCount += res.rawCount;
+    if (res.estimatedTotalResults && !estimatedTotalResults) {
+      estimatedTotalResults = res.estimatedTotalResults;
+    }
+
+    let addedHere = 0;
+    for (const j of res.jobs) {
+      const k =
+        j.externalJobId ||
+        `${j.title.toLowerCase()}::${j.company.toLowerCase()}::${j.location.toLowerCase()}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      collected.push(j);
+      addedHere += 1;
+    }
+
+    params.onPageFetched?.({
+      pageNumber: pageIdx + 1,
+      jobsOnPage: res.jobs.length,
+      cumulativeUnique: collected.length,
+    });
+
+    currentToken = res.nextPageToken && !usedTokens.has(res.nextPageToken) ? res.nextPageToken : null;
+    if (res.rawCount === 0 || addedHere === 0 || !currentToken) {
+      if (!currentToken) exhausted = true;
+      break;
+    }
+
+    if (collected.length >= params.targetCount) break;
+    await sleepAbortable(250, params.signal);
+  }
+
+  return {
+    configured,
+    enabled,
+    jobs: collected,
+    rawCount,
+    pagesFetched,
+    requestsSent,
+    failedRequests,
+    estimatedCredits: pagesFetched * 5,
+    estimatedTotalResults,
+    nextPageToken: currentToken,
+    exhausted: exhausted || !currentToken,
+    errors,
+  };
 }
 
 // Legacy wrapper preserved for existing HiringOpportunitiesView (`/api/discovery/opportunities`)
 export async function searchScrapingdogJobs(params: {
   query: string;
   country: string;
+  signal?: AbortSignal;
 }): Promise<{
   configured: boolean;
   enabled: boolean;
   opportunities: HiringOpportunity[];
   error?: string;
 }> {
-  const res = await searchGoogleJobsUnified({ query: params.query, country: params.country });
-  const opportunities: HiringOpportunity[] = res.jobs.slice(0, 15).map((j) => ({
+  const res = await searchGoogleJobsPaginated({
+    query: params.query,
+    country: params.country,
+    targetCount: 30,
+    maxPages: 3,
+    signal: params.signal,
+  });
+  const opportunities: HiringOpportunity[] = res.jobs.map((j) => ({
     id: j.id,
     title: j.title,
     originalText: j.description,
@@ -803,12 +1659,12 @@ export async function searchScrapingdogJobs(params: {
     configured: res.configured,
     enabled: res.enabled,
     opportunities,
-    error: res.error,
+    error: res.errors[0],
   };
 }
 
 // ============================================================================
-// D. LINKEDIN_JOBS_API — Separate LinkedIn Jobs Provider
+// D. LINKEDIN_JOBS_API — Sequential Page-Based Pagination (page=1, 2, 3...)
 // ============================================================================
 
 export async function searchLinkedInJobs(params: {
@@ -817,10 +1673,14 @@ export async function searchLinkedInJobs(params: {
   location?: string;
   category?: string;
   page?: number;
+  signal?: AbortSignal;
 }): Promise<{
   configured: boolean;
   enabled: boolean;
   jobs: JobListing[];
+  rawCount: number;
+  nextPage: number | null;
+  hasMore: boolean;
   error?: string;
 }> {
   if (!isProviderEnabled('linkedin_jobs')) {
@@ -828,6 +1688,9 @@ export async function searchLinkedInJobs(params: {
       configured: isProviderConfigured('linkedin_jobs'),
       enabled: false,
       jobs: [],
+      rawCount: 0,
+      nextPage: null,
+      hasMore: false,
       error: 'LinkedIn Jobs API is disabled by admin.',
     };
   }
@@ -837,6 +1700,9 @@ export async function searchLinkedInJobs(params: {
       configured: false,
       enabled: true,
       jobs: [],
+      rawCount: 0,
+      nextPage: null,
+      hasMore: false,
       error: 'LINKEDIN_JOBS_API is not configured. Add it in server secrets or Admin Data Sources.',
     };
   }
@@ -845,6 +1711,9 @@ export async function searchLinkedInJobs(params: {
       configured: true,
       enabled: true,
       jobs: [],
+      rawCount: 0,
+      nextPage: null,
+      hasMore: false,
       error: 'Daily quota or budget cap reached for LinkedIn Jobs API.',
     };
   }
@@ -852,6 +1721,7 @@ export async function searchLinkedInJobs(params: {
   const cred = parseCredentialFormat(rawKey);
   const trackId: ProviderId = resolvedFrom === 'linkedin_jobs' ? 'linkedin_jobs' : resolvedFrom;
   const { linkedinGeoId } = getCountryParams(params.country);
+  const currentPage = Math.max(1, Number(params.page) || 1);
 
   const url = new URL(cred.baseUrl || 'https://api.scrapingdog.com/linkedinjobs/');
   url.searchParams.set('api_key', cred.apiKey);
@@ -860,15 +1730,19 @@ export async function searchLinkedInJobs(params: {
   if (params.location) {
     url.searchParams.set('location', params.location);
   }
-  url.searchParams.set('page', String(params.page ?? 1));
+  url.searchParams.set('page', String(currentPage));
 
   try {
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(SCRAPINGDOG_TIMEOUT_MS) });
+    const res = await fetchWithRetry(
+      url.toString(),
+      {},
+      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'LinkedIn Jobs API' }
+    );
     if (!res.ok) {
       const text = await res.text();
       const msg = `LinkedIn Jobs HTTP ${res.status}: ${text.slice(0, 160)}`;
       recordProviderUsage(trackId, false, 0, msg, { endpoint: 'linkedinjobs' });
-      return { configured: true, enabled: true, jobs: [], error: msg };
+      return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPage: null, hasMore: false, error: msg };
     }
     const payload = (await res.json()) as
       | ScrapingdogLinkedInJobResult[]
@@ -876,7 +1750,15 @@ export async function searchLinkedInJobs(params: {
 
     if (!Array.isArray(payload) && payload.message && !payload.jobs && !payload.data) {
       recordProviderUsage(trackId, false, 0, payload.message, { endpoint: 'linkedinjobs' });
-      return { configured: true, enabled: true, jobs: [], error: payload.message };
+      return {
+        configured: true,
+        enabled: true,
+        jobs: [],
+        rawCount: 0,
+        nextPage: null,
+        hasMore: false,
+        error: payload.message,
+      };
     }
 
     recordProviderUsage(trackId, true, 5, undefined, {
@@ -893,12 +1775,16 @@ export async function searchLinkedInJobs(params: {
           : [];
 
     const now = new Date().toISOString();
-    const jobs: JobListing[] = rawList.slice(0, 20).map((item, idx) => {
+    const jobs: JobListing[] = rawList.map((item, idx) => {
       const title = (item.job_position || 'LinkedIn Job Opportunity').slice(0, 220);
       const desc = (item.job_description || `${title} at ${item.company_name || 'Hiring Organization'}`).slice(0, 3500);
       const link = (item.job_link || '').slice(0, 590);
+      const seed =
+        item.job_id ||
+        item.job_link ||
+        `${title}_${item.company_name || ''}_${item.job_location || ''}_${currentPage}_${idx}`;
       return {
-        id: sanitizeLeadId('li_job', item.job_id, idx),
+        id: deterministicDocId('li_job', String(seed)),
         externalJobId: item.job_id ? String(item.job_id).slice(0, 120) : undefined,
         title,
         company: (item.company_name || 'Company not specified').slice(0, 150),
@@ -923,12 +1809,135 @@ export async function searchLinkedInJobs(params: {
       };
     });
 
-    return { configured: true, enabled: true, jobs };
+    const hasMore = rawList.length > 0;
+    return {
+      configured: true,
+      enabled: true,
+      jobs,
+      rawCount: rawList.length,
+      nextPage: hasMore ? currentPage + 1 : null,
+      hasMore,
+    };
   } catch (err) {
     const msg = formatProviderError('LinkedIn Jobs API', err, 'LinkedIn Jobs request failed');
     recordProviderUsage(trackId, false, 0, msg, { endpoint: 'linkedinjobs' });
-    return { configured: true, enabled: true, jobs: [], error: msg };
+    return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPage: null, hasMore: false, error: msg };
   }
+}
+
+export async function searchLinkedInJobsPaginated(params: {
+  query: string;
+  country: string;
+  location?: string;
+  category?: string;
+  targetCount: number;
+  startPage?: number;
+  maxPages?: number;
+  signal?: AbortSignal;
+  onPageFetched?: (info: { pageNumber: number; jobsOnPage: number; cumulativeUnique: number }) => void;
+}): Promise<{
+  configured: boolean;
+  enabled: boolean;
+  jobs: JobListing[];
+  rawCount: number;
+  pagesFetched: number;
+  requestsSent: number;
+  failedRequests: number;
+  estimatedCredits: number;
+  nextPage: number | null;
+  exhausted: boolean;
+  errors: string[];
+}> {
+  const maxPages = Math.min(12, Math.max(1, params.maxPages ?? 8));
+  const collected: JobListing[] = [];
+  const seenKeys = new Set<string>();
+  let currentPage: number | null = Math.max(1, params.startPage ?? 1);
+  let rawCount = 0;
+  let pagesFetched = 0;
+  let requestsSent = 0;
+  let failedRequests = 0;
+  let exhausted = false;
+  const errors: string[] = [];
+  let configured = true;
+  let enabled = true;
+
+  for (let idx = 0; idx < maxPages; idx++) {
+    if (params.signal?.aborted) break;
+    if (collected.length >= params.targetCount) break;
+    if (currentPage === null) {
+      exhausted = true;
+      break;
+    }
+
+    requestsSent += 1;
+    const res = await searchLinkedInJobs({
+      query: params.query,
+      country: params.country,
+      location: params.location,
+      category: params.category,
+      page: currentPage,
+      signal: params.signal,
+    });
+
+    configured = res.configured;
+    enabled = res.enabled;
+
+    if (!res.configured || !res.enabled) {
+      if (res.error) errors.push(res.error);
+      failedRequests += 1;
+      exhausted = true;
+      break;
+    }
+    if (res.error) {
+      failedRequests += 1;
+      errors.push(res.error);
+      break;
+    }
+
+    pagesFetched += 1;
+    rawCount += res.rawCount;
+
+    let addedHere = 0;
+    for (const j of res.jobs) {
+      const k =
+        j.externalJobId ||
+        `${j.originalUrl}::${j.title.toLowerCase()}::${j.company.toLowerCase()}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      collected.push(j);
+      addedHere += 1;
+    }
+
+    params.onPageFetched?.({
+      pageNumber: currentPage,
+      jobsOnPage: res.jobs.length,
+      cumulativeUnique: collected.length,
+    });
+
+    if (res.rawCount === 0 || addedHere === 0 || !res.hasMore) {
+      currentPage = null;
+      exhausted = true;
+      break;
+    }
+
+    currentPage = res.nextPage;
+    if (collected.length >= params.targetCount) break;
+    await sleepAbortable(250, params.signal);
+  }
+
+  return {
+    configured,
+    enabled,
+    jobs: collected,
+    rawCount,
+    pagesFetched,
+    requestsSent,
+    failedRequests,
+    estimatedCredits: pagesFetched * 5,
+    nextPage: currentPage,
+    exhausted: exhausted || currentPage === null,
+    errors,
+  };
 }
 
 function computeInitialHeuristicScore(input: {

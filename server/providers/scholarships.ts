@@ -4,7 +4,8 @@ import type {
   ScholarshipSourceType,
   ScholarshipVerificationStatus,
 } from '../../src/types/domain.ts';
-import { isSafePublicUrl, sanitizeLeadId } from './types.ts';
+import { sleepAbortable } from './bulk.ts';
+import { canonicalizeUrl, deterministicDocId, isSafePublicUrl } from './types.ts';
 import { searchScrapingdogGoogle } from './scrapingdog.ts';
 
 export function classifyScholarshipSource(rawUrl: string): {
@@ -113,57 +114,130 @@ export async function fetchOfficialScholarshipPageText(
   }
 }
 
+export interface ScholarshipSearchCandidate {
+  title: string;
+  link: string;
+  snippet: string;
+  displayedLink?: string;
+  sourceType: ScholarshipSourceType;
+  sourceVerificationStatus: ScholarshipVerificationStatus;
+}
+
 export async function discoverScholarshipsViaGoogleSearch(params: {
   query: string;
   country: string;
   state?: string;
   category?: string;
+  startPage?: number;
+  maxPages?: number;
+  maxCandidates?: number;
+  signal?: AbortSignal;
+  onPageFetched?: (info: { pageNumber: number; resultsOnPage: number; cumulativeCandidates: number }) => void;
 }): Promise<{
   configured: boolean;
   enabled: boolean;
-  candidates: Array<{
-    title: string;
-    link: string;
-    snippet: string;
-    displayedLink?: string;
-    sourceType: ScholarshipSourceType;
-    sourceVerificationStatus: ScholarshipVerificationStatus;
-  }>;
+  candidates: ScholarshipSearchCandidate[];
+  rawCount: number;
+  pagesFetched: number;
+  requestsSent: number;
+  failedRequests: number;
+  estimatedCredits: number;
+  estimatedTotalResults: number | null;
+  nextPage: number | null;
+  exhausted: boolean;
   error?: string;
 }> {
-  // Strictly reuse the preserved Scrapingdog Google Search Scraper
+  // Strictly reuse the preserved Scrapingdog Google Search Scraper with documented `page` parameter (0, 1, 2...)
   const statePart = params.state && params.state !== 'All' ? ` ${params.state}` : '';
-  const searchQuery = `${params.query}${statePart} ${params.country} scholarship official`.trim();
-  const res = await searchScrapingdogGoogle({
-    query: searchQuery,
-    country: params.country || 'India',
-  });
+  const lowerQ = params.query.toLowerCase();
+  const countryPart =
+    params.country && !lowerQ.includes(params.country.toLowerCase()) ? ` ${params.country}` : '';
+  const scholarshipWord = lowerQ.includes('scholarship') || lowerQ.includes('fellowship') ? '' : ' scholarship';
+  const searchQuery = `${params.query}${statePart}${countryPart}${scholarshipWord}`.replace(/\s+/g, ' ').trim();
 
-  if (!res.configured || !res.enabled || res.error) {
-    return {
-      configured: res.configured,
-      enabled: res.enabled,
-      candidates: [],
-      error: res.error,
-    };
-  }
+  const startPage = Math.max(0, Number(params.startPage ?? 0));
+  const maxPages = Math.min(10, Math.max(1, Number(params.maxPages ?? 3)));
+  const maxCandidates = Math.max(10, Number(params.maxCandidates ?? 60));
 
   const seenUrls = new Set<string>();
-  const candidates = [];
-  for (const r of res.results) {
-    if (!r.link || !r.title || !isSafePublicUrl(r.link)) continue;
-    const cleanUrl = r.link.split('#')[0];
-    if (seenUrls.has(cleanUrl)) continue;
-    seenUrls.add(cleanUrl);
-    const cls = classifyScholarshipSource(cleanUrl);
-    candidates.push({
-      title: r.title.slice(0, 220),
-      link: cleanUrl,
-      snippet: (r.snippet || '').slice(0, 600),
-      displayedLink: r.displayed_link,
-      sourceType: cls.sourceType,
-      sourceVerificationStatus: cls.verificationLabel,
+  const candidates: ScholarshipSearchCandidate[] = [];
+  let rawCount = 0;
+  let pagesFetched = 0;
+  let requestsSent = 0;
+  let failedRequests = 0;
+  let estimatedTotalResults: number | null = null;
+  let currentPage: number | null = startPage;
+  let exhausted = false;
+  let configured = true;
+  let enabled = true;
+  let firstError: string | undefined;
+
+  for (let idx = 0; idx < maxPages; idx++) {
+    if (params.signal?.aborted) break;
+    if (candidates.length >= maxCandidates) break;
+    if (currentPage === null) {
+      exhausted = true;
+      break;
+    }
+
+    requestsSent += 1;
+    const res = await searchScrapingdogGoogle({
+      query: searchQuery,
+      country: params.country || 'India',
+      page: currentPage,
+      signal: params.signal,
     });
+
+    configured = res.configured;
+    enabled = res.enabled;
+
+    if (!res.configured || !res.enabled || res.error) {
+      failedRequests += 1;
+      if (!firstError && res.error) firstError = res.error;
+      if (pagesFetched === 0) exhausted = true;
+      break;
+    }
+
+    pagesFetched += 1;
+    rawCount += res.rawCount;
+    if (res.estimatedTotalResults && !estimatedTotalResults) {
+      estimatedTotalResults = res.estimatedTotalResults;
+    }
+
+    let addedHere = 0;
+    for (const r of res.results) {
+      if (!r.link || !r.title || !isSafePublicUrl(r.link)) continue;
+      const cleanUrl = r.link.split('#')[0];
+      const canonical = canonicalizeUrl(cleanUrl);
+      if (!canonical || seenUrls.has(canonical)) continue;
+      seenUrls.add(canonical);
+      const cls = classifyScholarshipSource(cleanUrl);
+      candidates.push({
+        title: r.title.slice(0, 220),
+        link: cleanUrl,
+        snippet: (r.snippet || '').slice(0, 600),
+        displayedLink: r.displayed_link,
+        sourceType: cls.sourceType,
+        sourceVerificationStatus: cls.verificationLabel,
+      });
+      addedHere += 1;
+    }
+
+    params.onPageFetched?.({
+      pageNumber: currentPage,
+      resultsOnPage: res.results.length,
+      cumulativeCandidates: candidates.length,
+    });
+
+    if (res.rawCount === 0 || addedHere === 0) {
+      currentPage = null;
+      exhausted = true;
+      break;
+    }
+
+    currentPage += 1;
+    if (candidates.length >= maxCandidates) break;
+    await sleepAbortable(250, params.signal);
   }
 
   // Sort official portals/universities ahead of secondary directories
@@ -177,9 +251,18 @@ export async function discoverScholarshipsViaGoogleSearch(params: {
   candidates.sort((a, b) => rank(a.sourceType) - rank(b.sourceType));
 
   return {
-    configured: true,
-    enabled: true,
-    candidates: candidates.slice(0, 12),
+    configured,
+    enabled,
+    candidates,
+    rawCount,
+    pagesFetched,
+    requestsSent,
+    failedRequests,
+    estimatedCredits: pagesFetched * 5,
+    estimatedTotalResults,
+    nextPage: exhausted ? null : currentPage,
+    exhausted,
+    error: firstError,
   };
 }
 
@@ -196,7 +279,7 @@ export function buildFallbackScholarshipFromSignal(
     state?: string;
     category?: ScholarshipRecord['category'];
   },
-  idx: number
+  _idx: number
 ): ScholarshipRecord {
   const now = new Date().toISOString();
   const isOfficial =
@@ -218,8 +301,10 @@ export function buildFallbackScholarshipFromSignal(
       ? 'Partial Funding'
       : 'Not specified';
 
+  const cleanCanonical = canonicalizeUrl(candidate.link) || candidate.link;
+
   return {
-    id: sanitizeLeadId('sch', hostname, idx),
+    id: deterministicDocId('sch', `${hostname}_${cleanCanonical}`),
     title: candidate.title,
     provider: hostname,
     description:

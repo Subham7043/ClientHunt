@@ -77,6 +77,23 @@ export interface StudentProfile {
   updatedAt?: any;
 }
 
+export interface BusinessPhoto {
+  id: string;
+  imageUrl: string;
+  thumbnailUrl?: string;
+  caption?: string;
+  category?: string;
+  submittedBy?: string;
+  date?: string;
+  attribution?: string;
+}
+
+export interface BusinessPhotoCategory {
+  categoryId: string;
+  name: string;
+  count?: number;
+}
+
 export interface BusinessLead {
   id: string;
   ownerId?: string;
@@ -102,6 +119,15 @@ export interface BusinessLead {
   placesEnriched?: boolean;
   placesEnrichedAt?: string;
   dataId?: string;
+  mainPhoto?: string;
+  photos?: BusinessPhoto[];
+  photoCount?: number;
+  photoCategories?: BusinessPhotoCategory[];
+  photosNextPageToken?: string | null;
+  photosCategoryId?: string | null;
+  photosLoaded?: boolean;
+  photosFetchedAt?: string;
+  photosError?: string;
   source: string;
   sourceUrl?: string;
   providerId?: string;
@@ -681,6 +707,7 @@ export interface AuditLog {
 export type ProviderId =
   | 'google_maps_search'
   | 'google_maps_places'
+  | 'google_maps_photos'
   | 'google_jobs'
   | 'linkedin_jobs'
   | 'scrapingdog'
@@ -737,3 +764,63 @@ export interface AiTelemetryEntry {
   timestamp: string;
 }
 
+export type BulkResultLimit = 25 | 50 | 100 | 250 | 500;
+export type DiscoveryModule = 'businesses' | 'jobs' | 'scholarships';
+
+export interface DiscoveryTelemetry {
+  totalFetched: number;
+  uniqueResults: number;
+  duplicatesRemoved: number;
+  flaggedDuplicates: number;
+  pagesFetched: number;
+  requestsSent: number;
+  failedRequests: number;
+  sourcesUsed: string[];
+  estimatedCreditsConsumed: number;
+  providerEstimatedTotal?: number | null;
+  queriesExecuted: string[];
+  cached?: boolean;
+  stoppedReason?: string;
+}
+
+export interface DiscoveryRunProgress {
+  runId: string;
+  module: DiscoveryModule;
+  status: 'running' | 'completed' | 'cancelled' | 'error';
+  targetLimit: number;
+  currentFetched: number;
+  uniqueCount: number;
+  duplicatesRemoved: number;
+  pagesFetched: number;
+  requestsSent: number;
+  failedRequests: number;
+  totalQueries: number;
+  completedQueries: number;
+  currentStep: string;
+  sourcesUsed: string[];
+  estimatedCreditsConsumed: number;
+  startedAt: string;
+  updatedAt: string;
+  error?: string;
+}
+
+export interface DiscoveryContinuation {
+  queryCursors: Record<string, {
+    nextOffset?: number | null;
+    nextPage?: number | null;
+    nextPageToken?: string | null;
+    exhausted?: boolean;
+  }>;
+  lastSearchParams?: Record<string, any>;
+}
+
+export interface PaginatedDiscoveryStoreResponse<T> {
+  items: T[];
+  page: number;
+  pageSize: number;
+  totalStored: number;
+  totalMatching: number;
+  totalPages: number;
+  hasMoreStored: boolean;
+  lastTelemetry?: DiscoveryTelemetry | null;
+}

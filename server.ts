@@ -2,7 +2,12 @@ import express from 'express';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
-import { createRateLimiter, requireAdmin, requireAuth } from './server/auth.ts';
+import {
+  type AuthenticatedRequest,
+  createRateLimiter,
+  requireAdmin,
+  requireAuth,
+} from './server/auth.ts';
 import {
   analyzeBusinessWithGemini,
   classifyHiringPosts,
@@ -16,17 +21,22 @@ import {
 } from './server/ai.ts';
 import {
   enrichPlaceWithGoogleMapsPlaces,
+  fetchGoogleMapsPhotos,
+  searchGoogleJobsPaginated,
   searchGoogleJobsUnified,
   searchLinkedInJobs,
+  searchLinkedInJobsPaginated,
   searchScrapingdogGoogle,
   searchScrapingdogJobs,
   searchScrapingdogMaps,
+  searchScrapingdogMapsPaginated,
 } from './server/providers/scrapingdog.ts';
 import {
   buildFallbackScholarshipFromSignal,
   classifyScholarshipSource,
   discoverScholarshipsViaGoogleSearch,
   fetchOfficialScholarshipPageText,
+  type ScholarshipSearchCandidate,
 } from './server/providers/scholarships.ts';
 import {
   searchBraveWeb,
@@ -35,9 +45,27 @@ import {
   verifyDomainWithHunter,
 } from './server/providers/secondary.ts';
 import {
+  buildBusinessDiscoveryQueries,
+  buildJobDiscoveryQueries,
+  buildScholarshipDiscoveryQueries,
+  cancelManagedRun,
+  clearStoredModuleResults,
+  createEmptyContinuation,
+  createManagedRun,
+  getManagedRunProgress,
+  normalizeBulkLimit,
+  patchStoredBusinessLead,
+  queryStoredModuleResults,
+  runBounded,
+  sleepAbortable,
+  updateManagedRun,
+  upsertStoredModuleResults,
+} from './server/providers/bulk.ts';
+import {
   deduplicateBusinessLeads,
   deduplicateJobListings,
   deduplicateOpportunities,
+  deduplicateScholarshipRecords,
   extractDomain,
   getAllProviderHealth,
   getApiBudgetConfig,
@@ -53,6 +81,9 @@ import {
 } from './server/providers/types.ts';
 import type {
   BusinessLead,
+  DiscoveryContinuation,
+  DiscoveryModule,
+  DiscoveryTelemetry,
   EducationInstitution,
   HiringOpportunity,
   JobListing,
@@ -66,11 +97,17 @@ const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
 
 const discoveryLimiter = createRateLimiter('discovery', 20, 60 * 1000);
+const photosLimiter = createRateLimiter('photos', 60, 60 * 1000);
 const aiLimiter = createRateLimiter('ai', 25, 60 * 1000);
+
+function sanitizeRunId(raw: unknown, prefix: string): string {
+  const s = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return s || `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
@@ -84,6 +121,11 @@ async function startServer() {
         (isProviderConfigured('google_maps_search') && isProviderEnabled('google_maps_search')) ||
         (isProviderConfigured('scrapingdog') && isProviderEnabled('scrapingdog')),
       googleMapsPlacesConfigured:
+        (isProviderConfigured('google_maps_places') && isProviderEnabled('google_maps_places')) ||
+        (isProviderConfigured('google_maps_search') && isProviderEnabled('google_maps_search')) ||
+        (isProviderConfigured('scrapingdog') && isProviderEnabled('scrapingdog')),
+      googleMapsPhotosConfigured:
+        (isProviderConfigured('google_maps_photos') && isProviderEnabled('google_maps_photos')) ||
         (isProviderConfigured('google_maps_places') && isProviderEnabled('google_maps_places')) ||
         (isProviderConfigured('google_maps_search') && isProviderEnabled('google_maps_search')) ||
         (isProviderConfigured('scrapingdog') && isProviderEnabled('scrapingdog')),
@@ -103,9 +145,71 @@ async function startServer() {
   });
 
   // =========================================================================
+  // 0. REAL-TIME PROGRESS, CANCELLATION & SERVER-SIDE PAGINATED STORE
+  // =========================================================================
+  app.get('/api/discovery/progress/:runId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const progress = getManagedRunProgress(req.params.runId, req.user!.uid);
+    if (!progress) {
+      res.status(404).json({ error: 'Discovery run not found or expired.' });
+      return;
+    }
+    res.json({ progress });
+  });
+
+  app.post('/api/discovery/cancel/:runId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const cancelled = cancelManagedRun(req.params.runId, req.user!.uid);
+    res.json({ ok: cancelled });
+  });
+
+  app.get('/api/discovery/results/:module', requireAuth, (req: AuthenticatedRequest, res) => {
+    const mod = req.params.module as DiscoveryModule;
+    if (mod !== 'businesses' && mod !== 'jobs' && mod !== 'scholarships') {
+      res.status(400).json({ error: 'Invalid discovery module.' });
+      return;
+    }
+    const q = req.query;
+    const response = queryStoredModuleResults(req.user!.uid, mod, {
+      page: Number(q.page) || 1,
+      pageSize: Number(q.pageSize) || 50,
+      search: q.search ? String(q.search) : '',
+      sortBy: q.sortBy ? String(q.sortBy) : 'recent',
+      filters: {
+        onlyWebsite: q.onlyWebsite === 'true',
+        onlyEmail: q.onlyEmail === 'true',
+        onlyPhone: q.onlyPhone === 'true',
+        minRating: q.minRating ? Number(q.minRating) : undefined,
+        minReviews: q.minReviews ? Number(q.minReviews) : undefined,
+        minScore: q.minScore ? Number(q.minScore) : undefined,
+        category: q.category ? String(q.category) : undefined,
+        workMode: q.workMode ? String(q.workMode) : undefined,
+        employmentType: q.employmentType ? String(q.employmentType) : undefined,
+        sourceProvider: q.sourceProvider ? String(q.sourceProvider) : undefined,
+        salaryPresentOnly: q.salaryPresentOnly === 'true',
+        fundingType: q.fundingType ? String(q.fundingType) : undefined,
+        educationLevel: q.educationLevel ? String(q.educationLevel) : undefined,
+      },
+    });
+    res.json(response);
+  });
+
+  app.delete('/api/discovery/results/:module', requireAuth, (req: AuthenticatedRequest, res) => {
+    const mod = req.params.module as DiscoveryModule;
+    if (mod !== 'businesses' && mod !== 'jobs' && mod !== 'scholarships') {
+      res.status(400).json({ error: 'Invalid discovery module.' });
+      return;
+    }
+    clearStoredModuleResults(req.user!.uid, mod);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
   // 1. BUSINESS LEAD DISCOVERY & SELECTIVE PLACES ENRICHMENT
   // =========================================================================
-  app.post('/api/discovery/businesses', requireAuth, discoveryLimiter, async (req, res) => {
+  app.post('/api/discovery/businesses', requireAuth, discoveryLimiter, async (req: AuthenticatedRequest, res) => {
+    const uid = req.user!.uid;
+    const body = req.body || {};
+    const runId = sanitizeRunId(body.runId, 'biz');
+
     try {
       const {
         query = '',
@@ -118,107 +222,360 @@ async function startServer() {
         service = 'Social Media Management',
         includeOsm = true,
         includeFoursquare = false,
-      } = req.body || {};
+        includePhotos = true,
+        resultLimit = 25,
+        expandQueries = false,
+        fetchMore = false,
+        continuation = null,
+        page = 1,
+        pageSize,
+        replacePool = false,
+        sortBy = 'recent',
+      } = body;
 
       const cleanCity = String(city).trim().slice(0, 80) || 'Jaipur';
       const cleanCategory = String(category).trim().slice(0, 80) || 'Businesses';
       const cleanService = String(service).trim().slice(0, 100);
       const cleanLocality = String(locality || area).trim().slice(0, 80);
-      const locationCity = cleanLocality ? `${cleanLocality}, ${cleanCity}` : cleanCity;
       const searchQuery = String(query).trim().slice(0, 120) || cleanCategory;
+      const targetLimit = normalizeBulkLimit(resultLimit);
+      const useExpand = Boolean(expandQueries) || targetLimit > 25;
+      const effectivePageSize = Math.min(500, Math.max(10, Number(pageSize) || targetLimit));
 
-      const providerStateKey = `${isProviderConfigured('google_maps_search')}:${isProviderEnabled('google_maps_search')}:${isProviderConfigured('scrapingdog')}:${isProviderEnabled('scrapingdog')}`;
-      const cacheKey = `biz:${providerStateKey}:${country}:${state}:${locationCity}:${searchQuery}:${cleanService}:${includeOsm}:${includeFoursquare}`;
-      const cached = getCachedResult<any>(cacheKey);
-      if (cached) {
-        res.json({ ...cached, cached: true });
-        return;
-      }
+      const subQueries = buildBusinessDiscoveryQueries({
+        query: searchQuery,
+        category: cleanCategory,
+        service: cleanService,
+        city: cleanCity,
+        state: String(state),
+        country: String(country),
+        locality: cleanLocality || undefined,
+        resultLimit: targetLimit,
+        expandQueries: useExpand,
+      });
+
+      const incomingContinuation: DiscoveryContinuation =
+        fetchMore && continuation && typeof continuation === 'object'
+          ? continuation
+          : createEmptyContinuation({ query: searchQuery, city: cleanCity, category: cleanCategory });
+
+      const { controller } = createManagedRun({
+        runId,
+        ownerId: uid,
+        module: 'businesses',
+        targetLimit,
+        totalQueries: subQueries.length,
+      });
+
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          cancelManagedRun(runId, uid);
+        }
+      });
+
+      const pagesPerSubQuery =
+        targetLimit >= 500 ? 6 :
+        targetLimit >= 250 ? 5 :
+        targetLimit >= 100 ? 4 :
+        targetLimit >= 50 ? 3 : 2;
 
       const providerMessages: Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }> = [];
       let allLeads: BusinessLead[] = [];
+      let totalFetched = 0;
+      let pagesFetched = 0;
+      let requestsSent = 0;
+      let failedRequests = 0;
+      let estimatedCreditsConsumed = 0;
+      let providerEstimatedTotal: number | null = null;
+      const sourcesUsed = new Set<string>();
+      const queriesExecuted: string[] = [];
+      const nextContinuation: DiscoveryContinuation = {
+        queryCursors: { ...(incomingContinuation.queryCursors || {}) },
+        lastSearchParams: { query: searchQuery, city: cleanCity, category: cleanCategory, resultLimit: targetLimit },
+      };
 
-      const [mapsResult, osmResult, fsqResult] = await Promise.all([
-        searchScrapingdogMaps({
-          query: searchQuery,
-          country: String(country),
-          state: String(state),
-          city: cleanCity,
-          locality: cleanLocality || undefined,
-          category: cleanCategory,
-          service: cleanService,
-        }),
-        includeOsm
-          ? searchOpenStreetMapBusinesses({
-              query: searchQuery,
-              city: locationCity,
-              state: String(state),
-              country: String(country),
-              category: cleanCategory,
-              service: cleanService,
-            })
-          : Promise.resolve(null),
-        includeFoursquare && isProviderConfigured('foursquare')
-          ? searchFoursquarePlaces({
-              query: searchQuery,
-              city: locationCity,
-              country: String(country),
-              category: cleanCategory,
-              service: cleanService,
-            })
-          : Promise.resolve(null),
-      ]);
+      const perQueryTarget = Math.max(20, Math.ceil((targetLimit * 1.2) / Math.max(1, subQueries.length)));
+      let completedQueries = 0;
+      let mapsConfigured = true;
+      let mapsEnabled = true;
+      let firstMapsError: string | undefined;
+
+      // Controlled parallel batches across independent queries; sequential page offsets inside each query
+      await runBounded(
+        subQueries,
+        3,
+        async (sq) => {
+          if (controller.signal.aborted) return;
+          if (allLeads.length >= targetLimit * 1.3 && !fetchMore) return;
+
+          const cursorKey = `maps:${sq.queryText.toLowerCase()}::${(sq.locality || cleanCity).toLowerCase()}`;
+          const prevCursor = incomingContinuation.queryCursors?.[cursorKey];
+          if (fetchMore && prevCursor?.exhausted) return;
+
+          const label = sq.locality ? `${sq.queryText} (${sq.locality}, ${cleanCity})` : `${sq.queryText} (${cleanCity})`;
+          queriesExecuted.push(label);
+          updateManagedRun(runId, {
+            currentStep: `Fetching Google Maps pages for "${label}"...`,
+          });
+
+          const mapsRes = await searchScrapingdogMapsPaginated({
+            query: sq.queryText,
+            country: String(country),
+            state: String(state),
+            city: cleanCity,
+            locality: sq.locality,
+            category: cleanCategory,
+            service: cleanService,
+            targetCount: fetchMore ? Math.max(40, perQueryTarget) : perQueryTarget,
+            startOffset: fetchMore ? (prevCursor?.nextOffset ?? 0) : 0,
+            startPageToken: fetchMore ? (prevCursor?.nextPageToken ?? null) : null,
+            maxPages: fetchMore ? 2 : pagesPerSubQuery,
+            signal: controller.signal,
+            onPageFetched: (info) => {
+              updateManagedRun(runId, {
+                currentStep: `Maps "${sq.queryText}" offset ${info.pageOffset}: +${info.leadsOnPage} leads`,
+                currentFetched: totalFetched + info.cumulativeUnique,
+                pagesFetched: pagesFetched + info.pagesFetched,
+              });
+            },
+          });
+
+          mapsConfigured = mapsConfigured && mapsRes.configured;
+          mapsEnabled = mapsEnabled && mapsRes.enabled;
+          if (!firstMapsError && mapsRes.errors.length > 0) firstMapsError = mapsRes.errors[0];
+
+          totalFetched += mapsRes.rawCount;
+          pagesFetched += mapsRes.pagesFetched;
+          requestsSent += mapsRes.requestsSent;
+          failedRequests += mapsRes.failedRequests;
+          estimatedCreditsConsumed += mapsRes.estimatedCredits;
+          if (mapsRes.estimatedTotalResults && !providerEstimatedTotal) {
+            providerEstimatedTotal = mapsRes.estimatedTotalResults;
+          }
+          if (mapsRes.leads.length > 0) sourcesUsed.add('Google Maps Search');
+
+          allLeads = allLeads.concat(mapsRes.leads);
+          nextContinuation.queryCursors[cursorKey] = {
+            nextOffset: mapsRes.nextOffset,
+            nextPageToken: mapsRes.nextPageToken,
+            exhausted: mapsRes.exhausted,
+          };
+
+          completedQueries += 1;
+          updateManagedRun(runId, {
+            completedQueries,
+            currentFetched: totalFetched,
+            uniqueCount: allLeads.length,
+            pagesFetched,
+            requestsSent,
+            failedRequests,
+            estimatedCreditsConsumed,
+            sourcesUsed: Array.from(sourcesUsed),
+          });
+        },
+        controller.signal
+      );
 
       providerMessages.push({
         provider: 'Google Maps Search',
-        configured: mapsResult.configured,
-        enabled: mapsResult.enabled,
-        error: mapsResult.error,
+        configured: mapsConfigured,
+        enabled: mapsEnabled,
+        error: allLeads.length === 0 ? firstMapsError : undefined,
       });
-      allLeads = allLeads.concat(mapsResult.leads);
 
-      if (osmResult) {
-        providerMessages.push({
-          provider: 'OpenStreetMap',
-          configured: osmResult.configured,
-          enabled: osmResult.enabled,
-          error: osmResult.error,
-        });
-        allLeads = allLeads.concat(osmResult.leads);
+      // Supplementary OSM & Foursquare on initial run (rate-limit safe, non-blocking)
+      if (!fetchMore && !controller.signal.aborted && includeOsm) {
+        const osmQueries = subQueries.slice(0, targetLimit >= 100 ? 2 : 1);
+        for (const oq of osmQueries) {
+          if (controller.signal.aborted) break;
+          const locCity = oq.locality ? `${oq.locality}, ${cleanCity}` : cleanCity;
+          requestsSent += 1;
+          const osmRes = await searchOpenStreetMapBusinesses({
+            query: oq.queryText,
+            city: locCity,
+            state: String(state),
+            country: String(country),
+            category: cleanCategory,
+            service: cleanService,
+          });
+          if (osmRes.error) failedRequests += 1;
+          else if (osmRes.leads.length > 0) {
+            pagesFetched += 1;
+            totalFetched += osmRes.leads.length;
+            sourcesUsed.add('OpenStreetMap');
+            allLeads = allLeads.concat(osmRes.leads);
+          }
+          if (oq === osmQueries[0]) {
+            providerMessages.push({
+              provider: 'OpenStreetMap',
+              configured: osmRes.configured,
+              enabled: osmRes.enabled,
+              error: osmRes.error,
+            });
+          }
+          if (osmQueries.length > 1) await sleepAbortable(1050, controller.signal);
+        }
       }
 
-      if (fsqResult) {
+      if (!fetchMore && !controller.signal.aborted && includeFoursquare && isProviderConfigured('foursquare')) {
+        requestsSent += 1;
+        const locCity = cleanLocality ? `${cleanLocality}, ${cleanCity}` : cleanCity;
+        const fsqRes = await searchFoursquarePlaces({
+          query: searchQuery,
+          city: locCity,
+          country: String(country),
+          category: cleanCategory,
+          service: cleanService,
+        });
         providerMessages.push({
           provider: 'Foursquare',
-          configured: fsqResult.configured,
-          enabled: fsqResult.enabled,
-          error: fsqResult.error,
+          configured: fsqRes.configured,
+          enabled: fsqRes.enabled,
+          error: fsqRes.error,
         });
-        allLeads = allLeads.concat(fsqResult.leads);
+        if (fsqRes.error) failedRequests += 1;
+        else if (fsqRes.leads.length > 0) {
+          pagesFetched += 1;
+          totalFetched += fsqRes.leads.length;
+          sourcesUsed.add('Foursquare');
+          allLeads = allLeads.concat(fsqRes.leads);
+        }
       }
 
       const deduped = deduplicateBusinessLeads(allLeads);
-      const payload = {
-        leads: deduped.results,
+
+      // Bounded initial photo hydration: retrieve small initial photo previews for up to 6 top results with dataId
+      // Failures are strictly non-fatal so business search results always load cleanly.
+      const shouldHydrateInitialPhotos =
+        includePhotos !== false &&
+        !fetchMore &&
+        !controller.signal.aborted &&
+        isProviderEnabled('google_maps_photos') &&
+        isProviderConfigured('google_maps_photos');
+
+      if (shouldHydrateInitialPhotos) {
+        const candidates = deduped.results
+          .filter((lead) => Boolean(lead.dataId) && !lead.photosLoaded)
+          .slice(0, 6);
+
+        if (candidates.length > 0) {
+          updateManagedRun(runId, {
+            currentStep: `Retrieving initial business photos (${candidates.length} places)...`,
+          });
+          await runBounded(
+            candidates,
+            3,
+            async (lead) => {
+              if (controller.signal.aborted || !lead.dataId) return;
+              try {
+                const photoRes = await fetchGoogleMapsPhotos({
+                  dataId: lead.dataId,
+                  signal: controller.signal,
+                });
+                requestsSent += photoRes.requestsSent;
+                estimatedCreditsConsumed += photoRes.estimatedCredits;
+                if (photoRes.photos.length > 0) {
+                  sourcesUsed.add('Google Maps Photos');
+                  const previewPhotos = photoRes.photos.slice(0, 6);
+                  lead.mainPhoto =
+                    lead.mainPhoto ||
+                    previewPhotos[0]?.thumbnailUrl ||
+                    previewPhotos[0]?.imageUrl;
+                  lead.photos = previewPhotos;
+                  lead.photoCount = photoRes.totalPhotos ?? photoRes.photos.length;
+                  lead.photoCategories = photoRes.categories;
+                  lead.photosNextPageToken = photoRes.nextPageToken;
+                  lead.photosLoaded = true;
+                  lead.photosFetchedAt = new Date().toISOString();
+                } else if (photoRes.error) {
+                  lead.photosError = photoRes.error;
+                }
+              } catch {
+                // Non-fatal: business lead still displays normally
+              }
+            },
+            controller.signal
+          );
+        }
+      }
+
+      const wasCancelled = controller.signal.aborted;
+      const hasMoreProviders = Object.values(nextContinuation.queryCursors).some((c) => !c.exhausted);
+
+      const telemetry: DiscoveryTelemetry = {
+        totalFetched,
+        uniqueResults: deduped.results.length,
         duplicatesRemoved: deduped.duplicatesRemoved,
-        flaggedCount: deduped.flaggedCount,
-        providers: providerMessages,
+        flaggedDuplicates: deduped.flaggedCount,
+        pagesFetched,
+        requestsSent,
+        failedRequests,
+        sourcesUsed: Array.from(sourcesUsed),
+        estimatedCreditsConsumed,
+        providerEstimatedTotal,
+        queriesExecuted,
         cached: false,
+        stoppedReason: wasCancelled
+          ? 'Cancelled by user'
+          : !hasMoreProviders
+            ? 'Provider pages exhausted'
+            : undefined,
       };
 
-      if (deduped.results.length > 0) {
-        setCachedResult(cacheKey, payload);
-      }
-      res.json(payload);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Business discovery failed.',
+      const stored = upsertStoredModuleResults(
+        uid,
+        'businesses',
+        deduped.results,
+        telemetry,
+        Boolean(replacePool) && !fetchMore
+      );
+
+      const paginated = queryStoredModuleResults<BusinessLead>(uid, 'businesses', {
+        page: fetchMore ? 1 : Number(page) || 1,
+        pageSize: effectivePageSize,
+        sortBy: String(sortBy || 'recent'),
       });
+
+      updateManagedRun(runId, {
+        status: wasCancelled ? 'cancelled' : 'completed',
+        currentFetched: totalFetched,
+        uniqueCount: deduped.results.length,
+        duplicatesRemoved: deduped.duplicatesRemoved,
+        pagesFetched,
+        requestsSent,
+        failedRequests,
+        estimatedCreditsConsumed,
+        sourcesUsed: Array.from(sourcesUsed),
+        currentStep: wasCancelled ? 'Search cancelled (partial results saved)' : 'Discovery completed',
+      });
+
+      res.json({
+        leads: paginated.items,
+        newlyFetchedLeads: deduped.results,
+        page: paginated.page,
+        pageSize: paginated.pageSize,
+        totalStored: stored.totalStored,
+        totalMatching: paginated.totalMatching,
+        totalPages: paginated.totalPages,
+        hasMoreStored: paginated.hasMoreStored,
+        canFetchMore: hasMoreProviders,
+        duplicatesRemoved: deduped.duplicatesRemoved,
+        flaggedCount: deduped.flaggedCount,
+        telemetry,
+        continuation: nextContinuation,
+        providers: providerMessages,
+        runId,
+        cached: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Business discovery failed.';
+      updateManagedRun(runId, { status: 'error', error: msg, currentStep: msg });
+      res.status(500).json({ error: msg, runId });
     }
   });
 
   // Selective Places enrichment (conserves API credits by running on user-selected leads only)
-  app.post('/api/discovery/places-enrich', requireAuth, discoveryLimiter, async (req, res) => {
+  app.post('/api/discovery/places-enrich', requireAuth, discoveryLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const { leadId, providerId, dataId, businessName, city, country } = req.body || {};
       if (!businessName) {
@@ -233,10 +590,114 @@ async function startServer() {
         city: city ? String(city).slice(0, 80) : undefined,
         country: country ? String(country).slice(0, 80) : undefined,
       });
+      if (result.enriched && leadId) {
+        patchStoredBusinessLead(req.user!.uid, String(leadId), result.enriched);
+      }
       res.json(result);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Places enrichment failed.',
+      });
+    }
+  });
+
+  // On-demand & paginated Google Maps Photos retrieval (Search -> Places -> Photos)
+  app.post('/api/discovery/businesses/photos', requireAuth, photosLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const {
+        leadId,
+        dataId,
+        providerId,
+        businessName,
+        city,
+        country,
+        categoryId,
+        nextPageToken,
+        language,
+        forceRefresh,
+      } = req.body || {};
+
+      let effectiveDataId = dataId ? String(dataId).trim().slice(0, 180) : '';
+      let resolvedProviderId = providerId ? String(providerId).trim().slice(0, 140) : undefined;
+      let placesEnrichedPatch: Partial<BusinessLead> | null = null;
+
+      // Connected workflow: if data_id is missing, resolve via Google Maps Search / Places first
+      if (!effectiveDataId && businessName) {
+        const placeLookup = await enrichPlaceWithGoogleMapsPlaces({
+          leadId: leadId ? String(leadId) : undefined,
+          providerId: resolvedProviderId,
+          businessName: String(businessName).slice(0, 180),
+          city: city ? String(city).slice(0, 80) : undefined,
+          country: country ? String(country).slice(0, 80) : undefined,
+        });
+        if (placeLookup.enriched?.dataId) {
+          effectiveDataId = placeLookup.enriched.dataId;
+          resolvedProviderId = placeLookup.enriched.providerId || resolvedProviderId;
+          placesEnrichedPatch = placeLookup.enriched;
+        }
+      }
+
+      if (!effectiveDataId) {
+        res.json({
+          configured: isProviderConfigured('google_maps_photos'),
+          enabled: isProviderEnabled('google_maps_photos'),
+          cached: false,
+          dataId: '',
+          photos: [],
+          categories: [],
+          totalPhotos: 0,
+          nextPageToken: null,
+          requestsSent: 0,
+          estimatedCredits: 0,
+          error: 'This business record does not have a Google Maps data_id. Click "Enrich Place" or search via Google Maps Search.',
+        });
+        return;
+      }
+
+      const photoRes = await fetchGoogleMapsPhotos({
+        dataId: effectiveDataId,
+        categoryId: categoryId ? String(categoryId).slice(0, 160) : undefined,
+        nextPageToken: nextPageToken ? String(nextPageToken).slice(0, 1000) : undefined,
+        language: language ? String(language).slice(0, 10) : 'en',
+        forceRefresh: Boolean(forceRefresh),
+      });
+
+      // Persist retrieved photo metadata onto the exact stored business record for reload consistency
+      if (leadId && !nextPageToken && !categoryId && photoRes.photos.length > 0) {
+        const now = new Date().toISOString();
+        patchStoredBusinessLead(uid, String(leadId), {
+          ...(placesEnrichedPatch || {}),
+          dataId: effectiveDataId,
+          providerId: resolvedProviderId,
+          mainPhoto: photoRes.photos[0]?.thumbnailUrl || photoRes.photos[0]?.imageUrl,
+          photos: photoRes.photos.slice(0, 16),
+          photoCount: photoRes.totalPhotos ?? photoRes.photos.length,
+          photoCategories: photoRes.categories,
+          photosNextPageToken: photoRes.nextPageToken,
+          photosLoaded: true,
+          photosFetchedAt: now,
+          photosError: undefined,
+        });
+      } else if (leadId && placesEnrichedPatch) {
+        patchStoredBusinessLead(uid, String(leadId), placesEnrichedPatch);
+      }
+
+      res.json({
+        ...photoRes,
+        resolvedPlaceDetails: placesEnrichedPatch || undefined,
+      });
+    } catch (err) {
+      res.status(500).json({
+        configured: true,
+        enabled: true,
+        cached: false,
+        dataId: '',
+        photos: [],
+        categories: [],
+        totalPhotos: null,
+        nextPageToken: null,
+        error: err instanceof Error ? err.message : 'Google Maps Photos lookup failed.',
       });
     }
   });
@@ -271,7 +732,7 @@ async function startServer() {
       let opportunities: HiringOpportunity[] = [];
       const rawPostsForAi: Array<{ title: string; snippet: string; link: string; sourceName: string }> = [];
 
-      const [jobsRes, searchRes, braveRes] = await Promise.all([
+      const [jobsRes, searchRes, searchPage2Res, braveRes] = await Promise.all([
         searchScrapingdogJobs({
           query: `${cleanKeywords} ${cleanLocation}`.trim(),
           country: String(country),
@@ -279,6 +740,12 @@ async function startServer() {
         searchScrapingdogGoogle({
           query: `"${cleanKeywords}" ${cleanLocation} (freelance OR contract OR project)`.trim(),
           country: String(country),
+          page: 0,
+        }),
+        searchScrapingdogGoogle({
+          query: `"${cleanKeywords}" ${cleanLocation} (freelance OR contract OR project)`.trim(),
+          country: String(country),
+          page: 1,
         }),
         isProviderConfigured('brave') && isProviderEnabled('brave')
           ? searchBraveWeb(`${cleanKeywords} ${cleanLocation} freelance`)
@@ -306,7 +773,7 @@ async function startServer() {
         enabled: searchRes.enabled,
         error: searchRes.error,
       });
-      for (const r of searchRes.results.slice(0, 8)) {
+      for (const r of [...searchRes.results, ...searchPage2Res.results]) {
         if (r.title && r.link) {
           rawPostsForAi.push({
             title: r.title,
@@ -324,7 +791,7 @@ async function startServer() {
           enabled: braveRes.enabled ?? true,
           error: braveRes.error,
         });
-        for (const r of braveRes.results.slice(0, 5)) {
+        for (const r of braveRes.results) {
           rawPostsForAi.push({
             title: r.title,
             snippet: r.description || r.title,
@@ -337,11 +804,12 @@ async function startServer() {
       const now = new Date().toISOString();
       if (rawPostsForAi.length > 0 && classifyWithAi && isProviderConfigured('gemini') && isProviderEnabled('gemini')) {
         try {
-          const classified = await classifyHiringPosts(rawPostsForAi.slice(0, 12));
-          opportunities = rawPostsForAi.slice(0, 12).map((raw, i) => {
+          const toClassify = rawPostsForAi.slice(0, 20);
+          const classified = await classifyHiringPosts(toClassify);
+          const classifiedOpps: HiringOpportunity[] = toClassify.map((raw, i) => {
             const c = classified[i];
             return {
-              id: `opp_${i}_${Date.now()}`,
+              id: sanitizeLeadId('opp', `${raw.title}_${i}`, i),
               title: c?.title || raw.title,
               originalText: raw.snippet,
               companyName: c?.companyName || undefined,
@@ -359,6 +827,21 @@ async function startServer() {
               discoveredAt: now,
             };
           });
+          // Preserve overflow raw posts so results are never silently discarded
+          const overflowOpps: HiringOpportunity[] = rawPostsForAi.slice(20).map((raw, idx) => ({
+            id: sanitizeLeadId('opp_extra', `${raw.title}_${idx}`, idx + 20),
+            title: raw.title,
+            originalText: raw.snippet,
+            requiredService: cleanKeywords,
+            skillsRequired: [],
+            sourceName: raw.sourceName,
+            sourceUrl: raw.link,
+            aiClassification: 'Freelance Project',
+            confidenceScore: 68,
+            isDemo: false,
+            discoveredAt: now,
+          }));
+          opportunities = [...classifiedOpps, ...overflowOpps];
         } catch {
           opportunities = jobsRes.opportunities;
         }
@@ -384,19 +867,32 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 3. UNIFIED JOB & PROJECT DISCOVERY (Google Jobs + LinkedIn Jobs)
+  // 3. UNIFIED JOB & PROJECT DISCOVERY (Google Jobs Token + LinkedIn Page)
   // =========================================================================
-  app.post('/api/discovery/jobs', requireAuth, discoveryLimiter, async (req, res) => {
+  app.post('/api/discovery/jobs', requireAuth, discoveryLimiter, async (req: AuthenticatedRequest, res) => {
+    const uid = req.user!.uid;
+    const body = req.body || {};
+    const runId = sanitizeRunId(body.runId, 'job');
+
     try {
       const {
         query = 'Web Development',
         category = '',
         country = 'India',
         location = 'Jaipur, India',
+        workMode = 'All',
+        employmentType = 'All',
         includeGoogleJobs = true,
         includeLinkedInJobs = true,
+        resultLimit = 25,
+        expandQueries = false,
+        fetchMore = false,
+        continuation = null,
         page = 1,
-      } = req.body || {};
+        pageSize,
+        replacePool = false,
+        sortBy = 'recent',
+      } = body;
 
       const cleanQuery = String(query || category).trim().slice(0, 140);
       if (!cleanQuery) {
@@ -405,80 +901,266 @@ async function startServer() {
       }
       const cleanLocation = String(location).trim().slice(0, 100);
       const cleanCountry = String(country).trim().slice(0, 60) || 'India';
-      const stateKey = `${isProviderConfigured('google_jobs')}:${isProviderConfigured('linkedin_jobs')}:${isProviderConfigured('scrapingdog')}`;
-      const cacheKey = `jobs_unified:${stateKey}:${cleanCountry}:${cleanLocation}:${cleanQuery}:${includeGoogleJobs}:${includeLinkedInJobs}:${page}`;
-      const cached = getCachedResult<any>(cacheKey);
-      if (cached) {
-        res.json({ ...cached, cached: true });
-        return;
-      }
+      const targetLimit = normalizeBulkLimit(resultLimit);
+      const useExpand = Boolean(expandQueries) || targetLimit > 25;
+      const effectivePageSize = Math.min(500, Math.max(10, Number(pageSize) || targetLimit));
 
-      const [googleRes, linkedinRes] = await Promise.all([
-        includeGoogleJobs
-          ? searchGoogleJobsUnified({
-              query: cleanQuery,
-              country: cleanCountry,
-              location: cleanLocation,
-              category: category ? String(category) : undefined,
-            })
-          : Promise.resolve(null),
-        includeLinkedInJobs
-          ? searchLinkedInJobs({
-              query: cleanQuery,
-              country: cleanCountry,
-              location: cleanLocation,
-              category: category ? String(category) : undefined,
-              page: Number(page) || 1,
-            })
-          : Promise.resolve(null),
-      ]);
+      const subQueries = buildJobDiscoveryQueries({
+        query: cleanQuery,
+        category: category ? String(category) : undefined,
+        workMode: String(workMode),
+        employmentType: String(employmentType),
+        resultLimit: targetLimit,
+        expandQueries: useExpand,
+      });
+
+      const incomingContinuation: DiscoveryContinuation =
+        fetchMore && continuation && typeof continuation === 'object'
+          ? continuation
+          : createEmptyContinuation({ query: cleanQuery, location: cleanLocation, country: cleanCountry });
+
+      const { controller } = createManagedRun({
+        runId,
+        ownerId: uid,
+        module: 'jobs',
+        targetLimit,
+        totalQueries: subQueries.length,
+      });
+
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          cancelManagedRun(runId, uid);
+        }
+      });
+
+      const pagesPerSubQuery =
+        targetLimit >= 500 ? 7 :
+        targetLimit >= 250 ? 5 :
+        targetLimit >= 100 ? 4 :
+        targetLimit >= 50 ? 3 : 2;
+
+      let allJobs: JobListing[] = [];
+      let totalFetched = 0;
+      let pagesFetched = 0;
+      let requestsSent = 0;
+      let failedRequests = 0;
+      let estimatedCreditsConsumed = 0;
+      let providerEstimatedTotal: number | null = null;
+      const sourcesUsed = new Set<string>();
+      const queriesExecuted: string[] = [];
+      const nextContinuation: DiscoveryContinuation = {
+        queryCursors: { ...(incomingContinuation.queryCursors || {}) },
+        lastSearchParams: { query: cleanQuery, location: cleanLocation, country: cleanCountry, resultLimit: targetLimit },
+      };
+
+      let googleConfigured = true;
+      let googleEnabled = true;
+      let googleError: string | undefined;
+      let linkedinConfigured = true;
+      let linkedinEnabled = true;
+      let linkedinError: string | undefined;
+
+      const perQueryTarget = Math.max(20, Math.ceil((targetLimit * 1.2) / Math.max(1, subQueries.length)));
+      let completedQueries = 0;
+
+      await runBounded(
+        subQueries,
+        3,
+        async (sq) => {
+          if (controller.signal.aborted) return;
+          if (allJobs.length >= targetLimit * 1.3 && !fetchMore) return;
+
+          queriesExecuted.push(sq);
+          updateManagedRun(runId, {
+            currentStep: `Searching Google Jobs & LinkedIn for "${sq}"...`,
+          });
+
+          const gjKey = `gj:${sq.toLowerCase()}`;
+          const liKey = `li:${sq.toLowerCase()}`;
+          const gjCursor = incomingContinuation.queryCursors?.[gjKey];
+          const liCursor = incomingContinuation.queryCursors?.[liKey];
+
+          const [gRes, lRes] = await Promise.all([
+            includeGoogleJobs && !(fetchMore && gjCursor?.exhausted)
+              ? searchGoogleJobsPaginated({
+                  query: sq,
+                  country: cleanCountry,
+                  location: cleanLocation,
+                  category: category ? String(category) : undefined,
+                  targetCount: fetchMore ? 30 : Math.ceil(perQueryTarget * 0.6),
+                  startToken: fetchMore ? (gjCursor?.nextPageToken ?? null) : null,
+                  maxPages: fetchMore ? 2 : pagesPerSubQuery,
+                  signal: controller.signal,
+                })
+              : Promise.resolve(null),
+            includeLinkedInJobs && !(fetchMore && liCursor?.exhausted)
+              ? searchLinkedInJobsPaginated({
+                  query: sq,
+                  country: cleanCountry,
+                  location: cleanLocation,
+                  category: category ? String(category) : undefined,
+                  targetCount: fetchMore ? 30 : Math.ceil(perQueryTarget * 0.6),
+                  startPage: fetchMore ? (liCursor?.nextPage ?? 1) : 1,
+                  maxPages: fetchMore ? 2 : pagesPerSubQuery,
+                  signal: controller.signal,
+                })
+              : Promise.resolve(null),
+          ]);
+
+          if (gRes) {
+            googleConfigured = googleConfigured && gRes.configured;
+            googleEnabled = googleEnabled && gRes.enabled;
+            if (!googleError && gRes.errors.length > 0) googleError = gRes.errors[0];
+            totalFetched += gRes.rawCount;
+            pagesFetched += gRes.pagesFetched;
+            requestsSent += gRes.requestsSent;
+            failedRequests += gRes.failedRequests;
+            estimatedCreditsConsumed += gRes.estimatedCredits;
+            if (gRes.estimatedTotalResults && !providerEstimatedTotal) {
+              providerEstimatedTotal = gRes.estimatedTotalResults;
+            }
+            if (gRes.jobs.length > 0) sourcesUsed.add('Google Jobs');
+            allJobs = allJobs.concat(gRes.jobs);
+            nextContinuation.queryCursors[gjKey] = {
+              nextPageToken: gRes.nextPageToken,
+              exhausted: gRes.exhausted,
+            };
+          }
+
+          if (lRes) {
+            linkedinConfigured = linkedinConfigured && lRes.configured;
+            linkedinEnabled = linkedinEnabled && lRes.enabled;
+            if (!linkedinError && lRes.errors.length > 0) linkedinError = lRes.errors[0];
+            totalFetched += lRes.rawCount;
+            pagesFetched += lRes.pagesFetched;
+            requestsSent += lRes.requestsSent;
+            failedRequests += lRes.failedRequests;
+            estimatedCreditsConsumed += lRes.estimatedCredits;
+            if (lRes.jobs.length > 0) sourcesUsed.add('LinkedIn Jobs');
+            allJobs = allJobs.concat(lRes.jobs);
+            nextContinuation.queryCursors[liKey] = {
+              nextPage: lRes.nextPage,
+              exhausted: lRes.exhausted,
+            };
+          }
+
+          completedQueries += 1;
+          updateManagedRun(runId, {
+            completedQueries,
+            currentFetched: totalFetched,
+            uniqueCount: allJobs.length,
+            pagesFetched,
+            requestsSent,
+            failedRequests,
+            estimatedCreditsConsumed,
+            sourcesUsed: Array.from(sourcesUsed),
+          });
+        },
+        controller.signal
+      );
 
       const providers: Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }> = [];
-      let allJobs: JobListing[] = [];
-
-      if (googleRes) {
+      if (includeGoogleJobs) {
         providers.push({
           provider: 'Google Jobs',
-          configured: googleRes.configured,
-          enabled: googleRes.enabled,
-          error: googleRes.error,
+          configured: googleConfigured,
+          enabled: googleEnabled,
+          error: allJobs.some((j) => j.sourceProvider === 'Google Jobs') ? undefined : googleError,
         });
-        allJobs = allJobs.concat(googleRes.jobs);
       }
-
-      if (linkedinRes) {
+      if (includeLinkedInJobs) {
         providers.push({
           provider: 'LinkedIn Jobs',
-          configured: linkedinRes.configured,
-          enabled: linkedinRes.enabled,
-          error: linkedinRes.error,
+          configured: linkedinConfigured,
+          enabled: linkedinEnabled,
+          error: allJobs.some((j) => j.sourceProvider === 'LinkedIn Jobs') ? undefined : linkedinError,
         });
-        allJobs = allJobs.concat(linkedinRes.jobs);
       }
 
       const deduped = deduplicateJobListings(allJobs);
-      const payload = {
-        jobs: deduped.results,
+      const wasCancelled = controller.signal.aborted;
+      const hasMoreProviders = Object.values(nextContinuation.queryCursors).some((c) => !c.exhausted);
+
+      const telemetry: DiscoveryTelemetry = {
+        totalFetched,
+        uniqueResults: deduped.results.length,
+        duplicatesRemoved: deduped.duplicatesRemoved,
+        flaggedDuplicates: deduped.flaggedCount,
+        pagesFetched,
+        requestsSent,
+        failedRequests,
+        sourcesUsed: Array.from(sourcesUsed),
+        estimatedCreditsConsumed,
+        providerEstimatedTotal,
+        queriesExecuted,
+        cached: false,
+        stoppedReason: wasCancelled
+          ? 'Cancelled by user'
+          : !hasMoreProviders
+            ? 'Provider pages exhausted'
+            : undefined,
+      };
+
+      const stored = upsertStoredModuleResults(
+        uid,
+        'jobs',
+        deduped.results,
+        telemetry,
+        Boolean(replacePool) && !fetchMore
+      );
+
+      const paginated = queryStoredModuleResults<JobListing>(uid, 'jobs', {
+        page: fetchMore ? 1 : Number(page) || 1,
+        pageSize: effectivePageSize,
+        sortBy: String(sortBy || 'recent'),
+      });
+
+      updateManagedRun(runId, {
+        status: wasCancelled ? 'cancelled' : 'completed',
+        currentFetched: totalFetched,
+        uniqueCount: deduped.results.length,
+        duplicatesRemoved: deduped.duplicatesRemoved,
+        pagesFetched,
+        requestsSent,
+        failedRequests,
+        estimatedCreditsConsumed,
+        sourcesUsed: Array.from(sourcesUsed),
+        currentStep: wasCancelled ? 'Job search cancelled' : 'Job discovery completed',
+      });
+
+      res.json({
+        jobs: paginated.items,
+        newlyFetchedJobs: deduped.results,
+        page: paginated.page,
+        pageSize: paginated.pageSize,
+        totalStored: stored.totalStored,
+        totalMatching: paginated.totalMatching,
+        totalPages: paginated.totalPages,
+        hasMoreStored: paginated.hasMoreStored,
+        canFetchMore: hasMoreProviders,
         duplicatesRemoved: deduped.duplicatesRemoved,
         flaggedCount: deduped.flaggedCount,
+        telemetry,
+        continuation: nextContinuation,
         providers,
+        runId,
         cached: false,
-      };
-      if (deduped.results.length > 0) {
-        setCachedResult(cacheKey, payload);
-      }
-      res.json(payload);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unified job discovery failed.',
       });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unified job discovery failed.';
+      updateManagedRun(runId, { status: 'error', error: msg, currentStep: msg });
+      res.status(500).json({ error: msg, runId });
     }
   });
 
   // =========================================================================
   // 4. SCHOLARSHIP DISCOVERY (Strictly reuses Scrapingdog Google Search Scraper)
   // =========================================================================
-  app.post('/api/discovery/scholarships', requireAuth, discoveryLimiter, async (req, res) => {
+  app.post('/api/discovery/scholarships', requireAuth, discoveryLimiter, async (req: AuthenticatedRequest, res) => {
+    const uid = req.user!.uid;
+    const body = req.body || {};
+    const runId = sanitizeRunId(body.runId, 'sch');
+
     try {
       const {
         naturalQuery = '',
@@ -486,9 +1168,19 @@ async function startServer() {
         country = 'India',
         state = 'All',
         category = '',
+        educationLevel = 'All',
+        degree = '',
         verifyOfficialPages = true,
         studentProfile = null,
-      } = req.body || {};
+        resultLimit = 25,
+        expandQueries = false,
+        fetchMore = false,
+        continuation = null,
+        page = 1,
+        pageSize,
+        replacePool = false,
+        sortBy = 'recent',
+      } = body;
 
       let parsedNlq = null;
       let effectiveQuery = String(query).trim().slice(0, 160);
@@ -509,46 +1201,160 @@ async function startServer() {
         effectiveQuery = 'government merit postgraduate scholarships';
       }
 
-      const sdState = `${isProviderConfigured('scrapingdog')}:${isProviderEnabled('scrapingdog')}`;
-      const cacheKey = `sch:${sdState}:${effectiveCountry}:${effectiveState}:${category}:${effectiveQuery}:${verifyOfficialPages}`;
-      const cached = getCachedResult<any>(cacheKey);
-      if (cached) {
-        res.json({ ...cached, parsedNlq, cached: true });
-        return;
-      }
+      const targetLimit = normalizeBulkLimit(resultLimit);
+      const useExpand = Boolean(expandQueries) || targetLimit > 25;
+      const effectivePageSize = Math.min(500, Math.max(10, Number(pageSize) || targetLimit));
 
-      const discovery = await discoverScholarshipsViaGoogleSearch({
+      const subQueries = buildScholarshipDiscoveryQueries({
         query: effectiveQuery,
         country: effectiveCountry,
         state: effectiveState,
         category: category ? String(category) : undefined,
+        educationLevel: educationLevel ? String(educationLevel) : undefined,
+        degree: degree ? String(degree) : undefined,
+        resultLimit: targetLimit,
+        expandQueries: useExpand,
       });
+
+      const incomingContinuation: DiscoveryContinuation =
+        fetchMore && continuation && typeof continuation === 'object'
+          ? continuation
+          : createEmptyContinuation({ query: effectiveQuery, country: effectiveCountry, state: effectiveState });
+
+      const { controller } = createManagedRun({
+        runId,
+        ownerId: uid,
+        module: 'scholarships',
+        targetLimit,
+        totalQueries: subQueries.length,
+      });
+
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          cancelManagedRun(runId, uid);
+        }
+      });
+
+      const pagesPerSubQuery =
+        targetLimit >= 500 ? 6 :
+        targetLimit >= 250 ? 5 :
+        targetLimit >= 100 ? 4 :
+        targetLimit >= 50 ? 3 : 2;
+
+      const perQueryCandidatesCap = Math.max(15, Math.ceil((targetLimit * 1.25) / Math.max(1, subQueries.length)));
+      let allCandidates: ScholarshipSearchCandidate[] = [];
+      let totalFetched = 0;
+      let pagesFetched = 0;
+      let requestsSent = 0;
+      let failedRequests = 0;
+      let estimatedCreditsConsumed = 0;
+      let providerEstimatedTotal: number | null = null;
+      const queriesExecuted: string[] = [];
+      const nextContinuation: DiscoveryContinuation = {
+        queryCursors: { ...(incomingContinuation.queryCursors || {}) },
+        lastSearchParams: { query: effectiveQuery, country: effectiveCountry, state: effectiveState, resultLimit: targetLimit },
+      };
+
+      let sdConfigured = true;
+      let sdEnabled = true;
+      let sdError: string | undefined;
+      let completedQueries = 0;
+
+      await runBounded(
+        subQueries,
+        3,
+        async (sq) => {
+          if (controller.signal.aborted) return;
+          if (allCandidates.length >= targetLimit * 1.35 && !fetchMore) return;
+
+          const cursorKey = `sch:${sq.toLowerCase()}`;
+          const prevCursor = incomingContinuation.queryCursors?.[cursorKey];
+          if (fetchMore && prevCursor?.exhausted) return;
+
+          queriesExecuted.push(sq);
+          updateManagedRun(runId, {
+            currentStep: `Searching official portals & SERP pages for "${sq}"...`,
+          });
+
+          const dRes = await discoverScholarshipsViaGoogleSearch({
+            query: sq,
+            country: effectiveCountry,
+            state: effectiveState,
+            category: category ? String(category) : undefined,
+            startPage: fetchMore ? (prevCursor?.nextPage ?? 0) : 0,
+            maxPages: fetchMore ? 2 : pagesPerSubQuery,
+            maxCandidates: fetchMore ? 25 : perQueryCandidatesCap,
+            signal: controller.signal,
+            onPageFetched: (info) => {
+              updateManagedRun(runId, {
+                currentStep: `Scholarships "${sq}" page ${info.pageNumber + 1}: +${info.resultsOnPage} signals`,
+                currentFetched: totalFetched + info.cumulativeCandidates,
+                pagesFetched: pagesFetched + info.pageNumber + 1,
+              });
+            },
+          });
+
+          sdConfigured = sdConfigured && dRes.configured;
+          sdEnabled = sdEnabled && dRes.enabled;
+          if (!sdError && dRes.error) sdError = dRes.error;
+
+          totalFetched += dRes.rawCount;
+          pagesFetched += dRes.pagesFetched;
+          requestsSent += dRes.requestsSent;
+          failedRequests += dRes.failedRequests;
+          estimatedCreditsConsumed += dRes.estimatedCredits;
+          if (dRes.estimatedTotalResults && !providerEstimatedTotal) {
+            providerEstimatedTotal = dRes.estimatedTotalResults;
+          }
+
+          allCandidates = allCandidates.concat(dRes.candidates);
+          nextContinuation.queryCursors[cursorKey] = {
+            nextPage: dRes.nextPage,
+            exhausted: dRes.exhausted,
+          };
+
+          completedQueries += 1;
+          updateManagedRun(runId, {
+            completedQueries,
+            currentFetched: totalFetched,
+            uniqueCount: allCandidates.length,
+            pagesFetched,
+            requestsSent,
+            failedRequests,
+            estimatedCreditsConsumed,
+            sourcesUsed: ['Scrapingdog Google Search Scraper'],
+          });
+        },
+        controller.signal
+      );
 
       const providers = [
         {
           provider: 'Scrapingdog Google Search Scraper',
-          configured: discovery.configured,
-          enabled: discovery.enabled,
-          error: discovery.error,
+          configured: sdConfigured,
+          enabled: sdEnabled,
+          error: allCandidates.length === 0 ? sdError : undefined,
         },
       ];
 
-      if (discovery.candidates.length === 0) {
-        res.json({
-          scholarships: [],
-          parsedNlq,
-          providers,
-          cached: false,
-        });
-        return;
+      // Deduplicate URLs across multi-query candidates before optional page verification
+      const seenCandidateUrl = new Set<string>();
+      const uniqueCandidates: ScholarshipSearchCandidate[] = [];
+      for (const c of allCandidates) {
+        const key = c.link.toLowerCase();
+        if (seenCandidateUrl.has(key)) continue;
+        seenCandidateUrl.add(key);
+        uniqueCandidates.push(c);
       }
 
       const geminiReady = isProviderConfigured('gemini') && isProviderEnabled('gemini');
       const now = new Date().toISOString();
+      let officialVerifiedCount = 0;
 
-      // Selectively verify top official candidates by reading the real source page
-      const scholarships: ScholarshipRecord[] = await Promise.all(
-        discovery.candidates.map(async (cand, idx) => {
+      const scholarshipsRaw: ScholarshipRecord[] = await runBounded(
+        uniqueCandidates,
+        3,
+        async (cand, idx) => {
           const fallback = buildFallbackScholarshipFromSignal(
             cand,
             {
@@ -559,26 +1365,29 @@ async function startServer() {
             idx
           );
 
+          const isOfficial =
+            cand.sourceType !== 'Secondary Source' && cand.sourceType !== 'Unverified Source';
           const shouldFetchOfficial =
+            !controller.signal.aborted &&
             verifyOfficialPages &&
-            idx < 4 &&
-            cand.sourceType !== 'Secondary Source' &&
-            cand.sourceType !== 'Unverified Source';
+            isOfficial &&
+            officialVerifiedCount < 8;
 
           if (!shouldFetchOfficial) {
             return fallback;
           }
+          officialVerifiedCount += 1;
 
-          const page = await fetchOfficialScholarshipPageText(cand.link);
-          if (!page.ok || !page.text || !geminiReady) {
+          const pageContent = await fetchOfficialScholarshipPageText(cand.link);
+          if (!pageContent.ok || !pageContent.text || !geminiReady) {
             return fallback;
           }
 
           try {
             const extracted = await extractScholarshipFromPageText({
               url: cand.link,
-              pageTitle: page.title || cand.title,
-              pageText: page.text,
+              pageTitle: pageContent.title || cand.title,
+              pageText: pageContent.text,
               sourceType: cand.sourceType,
               countryHint: effectiveCountry,
               stateHint: effectiveState,
@@ -603,23 +1412,82 @@ async function startServer() {
           } catch {
             return fallback;
           }
-        })
+        },
+        controller.signal
       );
 
-      const payload = {
-        scholarships,
-        parsedNlq,
-        providers,
+      const deduped = deduplicateScholarshipRecords(scholarshipsRaw.filter(Boolean));
+      const wasCancelled = controller.signal.aborted;
+      const hasMoreProviders = Object.values(nextContinuation.queryCursors).some((c) => !c.exhausted);
+
+      const telemetry: DiscoveryTelemetry = {
+        totalFetched,
+        uniqueResults: deduped.results.length,
+        duplicatesRemoved: deduped.duplicatesRemoved + Math.max(0, allCandidates.length - uniqueCandidates.length),
+        flaggedDuplicates: deduped.flaggedCount,
+        pagesFetched,
+        requestsSent,
+        failedRequests,
+        sourcesUsed: uniqueCandidates.length > 0 ? ['Scrapingdog Google Search Scraper'] : [],
+        estimatedCreditsConsumed,
+        providerEstimatedTotal,
+        queriesExecuted,
         cached: false,
+        stoppedReason: wasCancelled
+          ? 'Cancelled by user'
+          : !hasMoreProviders
+            ? 'Provider pages exhausted'
+            : undefined,
       };
-      if (scholarships.length > 0) {
-        setCachedResult(cacheKey, payload);
-      }
-      res.json(payload);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Scholarship discovery failed.',
+
+      const stored = upsertStoredModuleResults(
+        uid,
+        'scholarships',
+        deduped.results,
+        telemetry,
+        Boolean(replacePool) && !fetchMore
+      );
+
+      const paginated = queryStoredModuleResults<ScholarshipRecord>(uid, 'scholarships', {
+        page: fetchMore ? 1 : Number(page) || 1,
+        pageSize: effectivePageSize,
+        sortBy: String(sortBy || 'recent'),
       });
+
+      updateManagedRun(runId, {
+        status: wasCancelled ? 'cancelled' : 'completed',
+        currentFetched: totalFetched,
+        uniqueCount: deduped.results.length,
+        duplicatesRemoved: telemetry.duplicatesRemoved,
+        pagesFetched,
+        requestsSent,
+        failedRequests,
+        estimatedCreditsConsumed,
+        sourcesUsed: telemetry.sourcesUsed,
+        currentStep: wasCancelled ? 'Scholarship search cancelled' : 'Scholarship discovery completed',
+      });
+
+      res.json({
+        scholarships: paginated.items,
+        newlyFetchedScholarships: deduped.results,
+        parsedNlq,
+        page: paginated.page,
+        pageSize: paginated.pageSize,
+        totalStored: stored.totalStored,
+        totalMatching: paginated.totalMatching,
+        totalPages: paginated.totalPages,
+        hasMoreStored: paginated.hasMoreStored,
+        canFetchMore: hasMoreProviders,
+        telemetry,
+        continuation: nextContinuation,
+        providers,
+        runId,
+        cached: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Scholarship discovery failed.';
+      updateManagedRun(runId, { status: 'error', error: msg, currentStep: msg });
+      res.status(500).json({ error: msg, runId });
     }
   });
 
@@ -851,6 +1719,7 @@ async function startServer() {
     const validIds: ProviderId[] = [
       'google_maps_search',
       'google_maps_places',
+      'google_maps_photos',
       'google_jobs',
       'linkedin_jobs',
       'scrapingdog',
@@ -920,6 +1789,34 @@ async function startServer() {
           configured: enriched.configured,
           count: enriched.enriched ? 1 : 0,
           error: enriched.error,
+        });
+        return;
+      }
+      if (id === 'google_maps_photos') {
+        const searchFirst = await searchScrapingdogMaps({
+          query: 'Hotel Rambagh Palace',
+          country: 'India',
+          city: 'Jaipur',
+          state: 'Rajasthan',
+          category: 'Hotels',
+          service: 'Photography',
+        });
+        const sample = searchFirst.leads.find((l) => Boolean(l.dataId)) || searchFirst.leads[0];
+        if (!sample?.dataId) {
+          res.json({
+            ok: isProviderConfigured('google_maps_photos'),
+            configured: isProviderConfigured('google_maps_photos'),
+            count: 0,
+            error: searchFirst.error || 'Could not obtain a sample data_id from Maps Search to test Photos API.',
+          });
+          return;
+        }
+        const photoResult = await fetchGoogleMapsPhotos({ dataId: sample.dataId });
+        res.json({
+          ok: photoResult.configured && !photoResult.error,
+          configured: photoResult.configured,
+          count: photoResult.photos.length,
+          error: photoResult.error,
         });
         return;
       }

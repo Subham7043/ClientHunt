@@ -42,7 +42,7 @@ const providerStates: Record<ProviderId, ProviderState> = {
     estimatedCreditsConsumed: 0,
     confirmedCreditsRemaining: null,
     costNote: 'Estimated (~5 provider credits/search when provider omits credit header)',
-    dailyQuotaLimit: 200,
+    dailyQuotaLimit: 600,
     lastSuccessfulSync: null,
     lastError: null,
     description: 'Location, locality & category business discovery via GOOGLE_MAPS_SEARCH_API.',
@@ -61,10 +61,29 @@ const providerStates: Record<ProviderId, ProviderState> = {
     estimatedCreditsConsumed: 0,
     confirmedCreditsRemaining: null,
     costNote: 'Selective per-lead enrichment (~5 provider credits/place lookup, 24h cached)',
-    dailyQuotaLimit: 150,
+    dailyQuotaLimit: 250,
     lastSuccessfulSync: null,
     lastError: null,
     description: 'On-demand Places enrichment for opening hours, verified address, phone & website.',
+  },
+  google_maps_photos: {
+    id: 'google_maps_photos',
+    name: 'Google Maps Photos API',
+    role: 'Geo & Maps',
+    enabled: true,
+    requiredEnvKey: 'GOOGLE_MAPS_PHOTOS_API',
+    runtimeKeyOverride: null,
+    requestsMade: 0,
+    successfulRequests: 0,
+    failedRequests: 0,
+    creditsConsumed: 0,
+    estimatedCreditsConsumed: 0,
+    confirmedCreditsRemaining: null,
+    costNote: 'On-demand place photos & paginated gallery (~5 credits/request, 30m cached)',
+    dailyQuotaLimit: 400,
+    lastSuccessfulSync: null,
+    lastError: null,
+    description: 'Retrieves verified place photos, thumbnails, categories & pagination via GOOGLE_MAPS_PHOTOS_API using data_id.',
   },
   google_jobs: {
     id: 'google_jobs',
@@ -80,7 +99,7 @@ const providerStates: Record<ProviderId, ProviderState> = {
     estimatedCreditsConsumed: 0,
     confirmedCreditsRemaining: null,
     costNote: 'Estimated (~5 provider credits/query unless confirmed header returned)',
-    dailyQuotaLimit: 200,
+    dailyQuotaLimit: 600,
     lastSuccessfulSync: null,
     lastError: null,
     description: 'Public job & hiring discovery via GOOGLE_JOBS_API.',
@@ -99,7 +118,7 @@ const providerStates: Record<ProviderId, ProviderState> = {
     estimatedCreditsConsumed: 0,
     confirmedCreditsRemaining: null,
     costNote: 'Estimated (~5 provider credits/query unless confirmed header returned)',
-    dailyQuotaLimit: 150,
+    dailyQuotaLimit: 600,
     lastSuccessfulSync: null,
     lastError: null,
     description: 'Additional public hiring & company job discovery via LINKEDIN_JOBS_API.',
@@ -118,7 +137,7 @@ const providerStates: Record<ProviderId, ProviderState> = {
     estimatedCreditsConsumed: 0,
     confirmedCreditsRemaining: null,
     costNote: 'Estimated (~5 credits/search; reused for Scholarship Discovery & Maps fallback)',
-    dailyQuotaLimit: 250,
+    dailyQuotaLimit: 800,
     lastSuccessfulSync: null,
     lastError: null,
     description: 'Preserved Google Search Scraper (reused for Scholarship Discovery & web verification).',
@@ -221,11 +240,13 @@ const providerStates: Record<ProviderId, ProviderState> = {
 };
 
 const failedRequestLogs: FailedRequestLog[] = [];
-let globalDailyEstimatedBudgetCap = 2500;
+let globalDailyEstimatedBudgetCap = 5000;
 
 export function getApiBudgetConfig(): {
   dailyEstimatedCreditCap: number;
   totalEstimatedCreditsUsed: number;
+  totalEstimatedCreditsToday: number;
+  capReached: boolean;
 } {
   const totalEstimatedCreditsUsed = Object.values(providerStates).reduce(
     (sum, p) => sum + p.estimatedCreditsConsumed,
@@ -234,6 +255,8 @@ export function getApiBudgetConfig(): {
   return {
     dailyEstimatedCreditCap: globalDailyEstimatedBudgetCap,
     totalEstimatedCreditsUsed,
+    totalEstimatedCreditsToday: totalEstimatedCreditsUsed,
+    capReached: totalEstimatedCreditsUsed >= globalDailyEstimatedBudgetCap,
   };
 }
 
@@ -475,6 +498,22 @@ export function sanitizeLeadId(prefix: string, raw: string | number | undefined,
   return `${prefix}_${cleanRaw || String(fallback)}_${ts}`.slice(0, 120);
 }
 
+// Deterministic ID helper for persistent DB storage across refreshes
+export function deterministicDocId(prefix: string, uniqueSeed: string): string {
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < uniqueSeed.length; i++) {
+    h1 ^= uniqueSeed.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  const hashHex = (h1 >>> 0).toString(36);
+  const slug = uniqueSeed
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 48);
+  return `${prefix}_${slug}_${hashHex}`.slice(0, 120);
+}
+
 // Deduplication helpers
 export function normalizeBusinessName(name: string): string {
   return name
@@ -482,6 +521,28 @@ export function normalizeBusinessName(name: string): string {
     .replace(/\b(pvt|ltd|llp|inc|llc|co|company|jaipur|rajasthan|india)\b/g, '')
     .replace(/[^a-z0-9]/g, '')
     .trim();
+}
+
+export function normalizeTextToken(raw?: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .trim();
+}
+
+export function canonicalizeUrl(rawUrl?: string): string {
+  if (!rawUrl || rawUrl === 'Not available' || rawUrl === 'Not specified') return '';
+  try {
+    const u = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+    const removeParams = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'trk', 'ref', 'refId', 'trackingId', 'position', 'pageNum'];
+    removeParams.forEach((p) => u.searchParams.delete(p));
+    u.hash = '';
+    const pathname = u.pathname.replace(/\/+$/, '') || '/';
+    const qs = u.searchParams.toString();
+    return `${u.origin.toLowerCase()}${pathname}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return rawUrl.trim().toLowerCase().split('#')[0];
+  }
 }
 
 export function extractDomain(url?: string): string {
@@ -500,7 +561,7 @@ export function deduplicateBusinessLeads(leads: BusinessLead[]): {
   flaggedCount: number;
 } {
   const seenExact = new Map<string, BusinessLead>();
-  const seenNames = new Map<string, BusinessLead>();
+  const seenNameCity = new Map<string, BusinessLead>();
   const results: BusinessLead[] = [];
   let duplicatesRemoved = 0;
   let flaggedCount = 0;
@@ -508,29 +569,53 @@ export function deduplicateBusinessLeads(leads: BusinessLead[]): {
   for (const lead of leads) {
     const domain = extractDomain(lead.website);
     const normName = normalizeBusinessName(lead.businessName);
-    const exactKey = lead.providerId
-      ? `pid:${lead.providerId}`
-      : domain
-        ? `dom:${domain}:${normName}`
-        : lead.sourceUrl
-          ? `url:${lead.sourceUrl}`
-          : '';
+    const normAddr = normalizeTextToken(lead.address);
+    const normLoc = normalizeTextToken(lead.locality || lead.city || lead.location);
+    const cleanSource = canonicalizeUrl(lead.sourceUrl);
 
-    if (exactKey && seenExact.has(exactKey)) {
+    const exactKeys: string[] = [];
+    if (lead.providerId) exactKeys.push(`pid:${lead.providerId.trim().toLowerCase()}`);
+    if (lead.dataId) exactKeys.push(`did:${lead.dataId.trim().toLowerCase()}`);
+    if (cleanSource && !cleanSource.endsWith('google.com/maps')) exactKeys.push(`url:${cleanSource}`);
+    if (normName && normAddr.length >= 6) exactKeys.push(`na:${normName}::${normAddr}`);
+    if (domain && normName && normLoc) exactKeys.push(`dom:${domain}::${normName}::${normLoc}`);
+
+    const matchedExisting = exactKeys.map((k) => seenExact.get(k)).find(Boolean);
+    if (matchedExisting) {
+      // Merge richer fields into existing record if missing
+      if (!matchedExisting.website && lead.website) {
+        matchedExisting.website = lead.website;
+        matchedExisting.hasWebsite = true;
+      }
+      if (!matchedExisting.publicPhone && lead.publicPhone) matchedExisting.publicPhone = lead.publicPhone;
+      if (!matchedExisting.address && lead.address) matchedExisting.address = lead.address;
+      if (matchedExisting.rating == null && lead.rating != null) matchedExisting.rating = lead.rating;
+      if (matchedExisting.reviewCount == null && lead.reviewCount != null) matchedExisting.reviewCount = lead.reviewCount;
+      if (!matchedExisting.dataId && lead.dataId) matchedExisting.dataId = lead.dataId;
+      if (!matchedExisting.mainPhoto && lead.mainPhoto) matchedExisting.mainPhoto = lead.mainPhoto;
+      if ((!matchedExisting.photos || matchedExisting.photos.length === 0) && lead.photos?.length) {
+        matchedExisting.photos = lead.photos;
+        matchedExisting.photoCount = lead.photoCount ?? lead.photos.length;
+        matchedExisting.photoCategories = lead.photoCategories;
+        matchedExisting.photosNextPageToken = lead.photosNextPageToken;
+        matchedExisting.photosLoaded = lead.photosLoaded;
+        matchedExisting.photosFetchedAt = lead.photosFetchedAt;
+      }
       duplicatesRemoved += 1;
       continue;
     }
 
-    const existingByName = normName ? seenNames.get(normName) : undefined;
+    const cityKey = `${normName}::${normalizeTextToken(lead.city || lead.location)}`;
+    const existingByNameCity = normName.length >= 4 ? seenNameCity.get(cityKey) : undefined;
     const copy = { ...lead };
-    if (existingByName) {
+    if (existingByNameCity && (!normAddr || !existingByNameCity.address)) {
       copy.possibleDuplicate = true;
-      copy.duplicateReason = `Matches normalized name "${existingByName.businessName}" from ${existingByName.source}`;
+      copy.duplicateReason = `Matches normalized name "${existingByNameCity.businessName}" in ${existingByNameCity.city || existingByNameCity.location} (${existingByNameCity.source})`;
       flaggedCount += 1;
     }
 
-    if (exactKey) seenExact.set(exactKey, copy);
-    if (normName && !seenNames.has(normName)) seenNames.set(normName, copy);
+    exactKeys.forEach((k) => seenExact.set(k, copy));
+    if (normName.length >= 4 && !seenNameCity.has(cityKey)) seenNameCity.set(cityKey, copy);
     results.push(copy);
   }
 
@@ -541,7 +626,7 @@ export function deduplicateOpportunities(items: HiringOpportunity[]): HiringOppo
   const seen = new Set<string>();
   const out: HiringOpportunity[] = [];
   for (const item of items) {
-    const key = `${item.sourceUrl}::${item.title.toLowerCase().trim()}`;
+    const key = `${canonicalizeUrl(item.sourceUrl)}::${item.title.toLowerCase().trim()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(item);
@@ -554,40 +639,124 @@ export function deduplicateJobListings(jobs: JobListing[]): {
   duplicatesRemoved: number;
   flaggedCount: number;
 } {
-  const seenExact = new Set<string>();
-  const seenTitleCompany = new Map<string, JobListing>();
+  const seenExact = new Map<string, JobListing>();
+  const seenTitleCompany = new Map<string, JobListing[]>();
   const results: JobListing[] = [];
   let duplicatesRemoved = 0;
   let flaggedCount = 0;
 
   for (const job of jobs) {
-    const normTitle = job.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const normCompany = job.company.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const normLoc = job.location.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const cleanUrl = (job.originalUrl || '').split('?')[0].toLowerCase();
+    const normTitle = normalizeTextToken(job.title);
+    const normCompany = normalizeTextToken(job.company);
+    const normLoc = normalizeTextToken(job.location);
+    const cleanOrigUrl = canonicalizeUrl(job.originalUrl);
+    const cleanApplyUrl = canonicalizeUrl(job.applicationUrl);
 
-    const exactKeys = [
-      job.externalJobId ? `ext:${job.externalJobId}` : '',
-      cleanUrl && cleanUrl !== 'https://www.google.com/search' ? `url:${cleanUrl}` : '',
-      `tc:${normTitle}:${normCompany}:${normLoc}`,
-    ].filter(Boolean);
+    const exactKeys: string[] = [];
+    if (job.externalJobId) exactKeys.push(`ext:${job.sourceProvider}:${job.externalJobId.trim().toLowerCase()}`);
+    if (cleanOrigUrl && !cleanOrigUrl.includes('google.com/search')) exactKeys.push(`url:${cleanOrigUrl}`);
+    if (cleanApplyUrl && cleanApplyUrl !== cleanOrigUrl && !cleanApplyUrl.includes('google.com/search')) {
+      exactKeys.push(`apply:${cleanApplyUrl}:${normTitle}`);
+    }
+    if (normTitle && normCompany && normCompany !== 'companynotspecified' && normLoc) {
+      exactKeys.push(`tcl:${normTitle}::${normCompany}::${normLoc}`);
+    }
 
-    if (exactKeys.some((k) => seenExact.has(k))) {
+    const exactHit = exactKeys.map((k) => seenExact.get(k)).find(Boolean);
+    if (exactHit) {
+      if (exactHit.salary === 'Not specified' && job.salary && job.salary !== 'Not specified') {
+        exactHit.salary = job.salary;
+      }
+      if (exactHit.description.length < job.description.length) {
+        exactHit.description = job.description;
+      }
       duplicatesRemoved += 1;
       continue;
     }
 
-    const tcKey = `${normTitle}:${normCompany}`;
-    const existingTc = seenTitleCompany.get(tcKey);
+    // Check cross-provider overlap where location granularity differs (e.g. "Jaipur" vs "Jaipur, Rajasthan, India")
+    const tcKey = `${normTitle}::${normCompany}`;
+    const existingList = normTitle && normCompany !== 'companynotspecified' ? seenTitleCompany.get(tcKey) || [] : [];
+    const locOverlap = existingList.find(
+      (ex) => {
+        const exLoc = normalizeTextToken(ex.location);
+        return exLoc && normLoc && (exLoc.includes(normLoc) || normLoc.includes(exLoc));
+      }
+    );
+    if (locOverlap) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+
     const copy = { ...job };
-    if (existingTc) {
+    if (existingList.length > 0 && normCompany !== 'companynotspecified') {
       copy.possibleDuplicate = true;
-      copy.duplicateReason = `Similar title & company also listed via ${existingTc.sourceProvider}`;
+      copy.duplicateReason = `Same title & company also listed in ${existingList[0].location} via ${existingList[0].sourceProvider}`;
       flaggedCount += 1;
     }
 
-    exactKeys.forEach((k) => seenExact.add(k));
-    if (!seenTitleCompany.has(tcKey)) seenTitleCompany.set(tcKey, copy);
+    exactKeys.forEach((k) => seenExact.set(k, copy));
+    if (normTitle && normCompany !== 'companynotspecified') {
+      seenTitleCompany.set(tcKey, [...existingList, copy]);
+    }
+    results.push(copy);
+  }
+
+  return { results, duplicatesRemoved, flaggedCount };
+}
+
+export function deduplicateScholarshipRecords<
+  T extends {
+    title: string;
+    provider?: string;
+    country?: string;
+    sourceUrl?: string;
+    officialApplicationUrl?: string;
+    possibleDuplicate?: boolean;
+    duplicateReason?: string;
+  }
+>(records: T[]): {
+  results: T[];
+  duplicatesRemoved: number;
+  flaggedCount: number;
+} {
+  const seenUrl = new Set<string>();
+  const seenTitleProvCountry = new Set<string>();
+  const seenTitleOnly = new Map<string, T>();
+  const results: T[] = [];
+  let duplicatesRemoved = 0;
+  let flaggedCount = 0;
+
+  for (const rec of records) {
+    const cleanSource = canonicalizeUrl(rec.sourceUrl);
+    const cleanOfficial = canonicalizeUrl(rec.officialApplicationUrl);
+    const normTitle = normalizeTextToken(rec.title);
+    const normProv = normalizeTextToken(rec.provider);
+    const normCountry = normalizeTextToken(rec.country);
+
+    if ((cleanSource && seenUrl.has(cleanSource)) || (cleanOfficial && seenUrl.has(cleanOfficial))) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+
+    const tpcKey = `${normTitle}::${normProv}::${normCountry}`;
+    if (normTitle && normProv && seenTitleProvCountry.has(tpcKey)) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+
+    const copy = { ...rec };
+    const similarTitle = normTitle.length >= 12 ? seenTitleOnly.get(normTitle) : undefined;
+    if (similarTitle && similarTitle.provider !== rec.provider) {
+      copy.possibleDuplicate = true;
+      copy.duplicateReason = `Similar scholarship title from ${similarTitle.provider || 'another source'}`;
+      flaggedCount += 1;
+    }
+
+    if (cleanSource) seenUrl.add(cleanSource);
+    if (cleanOfficial) seenUrl.add(cleanOfficial);
+    if (normTitle && normProv) seenTitleProvCountry.add(tpcKey);
+    if (normTitle && !seenTitleOnly.has(normTitle)) seenTitleOnly.set(normTitle, copy);
     results.push(copy);
   }
 

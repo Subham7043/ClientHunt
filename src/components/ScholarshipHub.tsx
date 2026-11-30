@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bell,
@@ -36,11 +36,17 @@ import { DEMO_SCHOLARSHIPS } from '../data/demoData';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../lib/apiClient';
+import { persistScholarshipsToFirestore } from '../lib/discoveryPersistence';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   SCHOLARSHIP_APPLICATION_STATUSES,
+  type BulkResultLimit,
+  type DiscoveryContinuation,
+  type DiscoveryRunProgress,
+  type DiscoveryTelemetry,
   type EducationInstitution,
   type NotificationItem,
+  type PaginatedDiscoveryStoreResponse,
   type SavedScholarship,
   type ScholarshipApplication,
   type ScholarshipApplicationStatus,
@@ -49,6 +55,12 @@ import {
   type ScholarshipReminder,
   type StudentProfile,
 } from '../types/domain';
+import {
+  BulkLimitSelector,
+  BulkPaginationFooter,
+  BulkProgressBanner,
+  BulkTelemetryBar,
+} from './BulkSearchControls';
 import { AccountSettingsView } from './FreelancerWorkspace';
 
 export type ScholarshipSection =
@@ -144,11 +156,31 @@ export function ScholarshipHub({
   const [demoMode, setDemoMode] = useState(false);
 
   const [searching, setSearching] = useState(false);
+  const [fetchingMoreLive, setFetchingMoreLive] = useState(false);
+  const [loadingMoreStored, setLoadingMoreStored] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [liveResults, setLiveResults] = useState<ScholarshipRecord[]>([]);
   const [verifiedCurated, setVerifiedCurated] = useState<ScholarshipRecord[]>([]);
   const [parsedNlq, setParsedNlq] = useState<Record<string, string> | null>(null);
   const [providerError, setProviderError] = useState<string | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+
+  // Bulk & server-side pagination state
+  const [resultLimit, setResultLimit] = useState<BulkResultLimit>(25);
+  const [expandQueries, setExpandQueries] = useState(false);
+  const [pageSize, setPageSize] = useState<number>(25);
+  const [sortBy, setSortBy] = useState<string>('recent');
+  const [page, setPage] = useState<number>(1);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [totalStored, setTotalStored] = useState<number>(0);
+  const [totalMatching, setTotalMatching] = useState<number>(0);
+  const [hasMoreStored, setHasMoreStored] = useState<boolean>(false);
+  const [canFetchMore, setCanFetchMore] = useState<boolean>(false);
+  const [telemetry, setTelemetry] = useState<DiscoveryTelemetry | null>(null);
+  const [continuation, setContinuation] = useState<DiscoveryContinuation | null>(null);
+  const [progress, setProgress] = useState<DiscoveryRunProgress | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // University / Educational institutions lookup
   const [instQuery, setInstQuery] = useState('University');
@@ -256,11 +288,39 @@ export function ScholarshipHub({
       (err) => handleFirestoreError(err, OperationType.LIST, 'scholarshipReminders')
     );
 
-    const u4 = onSnapshot(
-      query(collection(db, 'scholarships'), where('sourceVerificationStatus', '==', 'Verified'), limit(40)),
-      (snap) => setVerifiedCurated(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }))),
+    let verifiedItems: ScholarshipRecord[] = [];
+    let ownedItems: ScholarshipRecord[] = [];
+    const mergeCuratedAndOwned = () => {
+      const seen = new Set<string>();
+      const merged: ScholarshipRecord[] = [];
+      for (const item of [...ownedItems, ...verifiedItems]) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+      setVerifiedCurated(merged);
+    };
+
+    const u4a = onSnapshot(
+      query(collection(db, 'scholarships'), where('sourceVerificationStatus', '==', 'Verified')),
+      (snap) => {
+        verifiedItems = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+        mergeCuratedAndOwned();
+      },
       () => {
         // Silent if none or rules pending
+      }
+    );
+
+    const u4b = onSnapshot(
+      query(collection(db, 'scholarships'), where('ownerId', '==', uid)),
+      (snap) => {
+        ownedItems = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+        mergeCuratedAndOwned();
+      },
+      () => {
+        // Silent if none
       }
     );
 
@@ -274,7 +334,8 @@ export function ScholarshipHub({
       u1();
       u2();
       u3();
-      u4();
+      u4a();
+      u4b();
       u5();
     };
   }, [firebaseUser]);
@@ -306,14 +367,71 @@ export function ScholarshipHub({
     [firebaseUser, profileForm]
   );
 
+  const fetchStoredScholarshipsPage = useCallback(
+    async (targetPage: number, append = false, overridePageSize?: number, overrideSort?: string) => {
+      if (!firebaseUser || demoMode) return;
+      const effectiveSize = overridePageSize ?? pageSize;
+      const effectiveSort = overrideSort ?? sortBy;
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        pageSize: String(effectiveSize),
+        sortBy: effectiveSort,
+      });
+      if (keywordQuery.trim()) params.set('search', keywordQuery.trim());
+      if (categoryFilter !== 'All Categories') params.set('category', categoryFilter);
+      if (fundingFilter !== 'All') params.set('fundingType', fundingFilter);
+      if (educationFilter !== 'All') params.set('educationLevel', educationFilter);
+
+      const res = await apiFetch<PaginatedDiscoveryStoreResponse<ScholarshipRecord>>(
+        `/api/discovery/results/scholarships?${params.toString()}`
+      );
+      setLiveResults((prev) => {
+        if (!append) return res.items || [];
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...(res.items || []).filter((x) => !seen.has(x.id))];
+      });
+      setPage(res.page || 1);
+      setTotalPages(res.totalPages || 1);
+      setTotalStored(res.totalStored || 0);
+      setTotalMatching(res.totalMatching || 0);
+      setHasMoreStored(Boolean(res.hasMoreStored));
+      if (res.lastTelemetry) setTelemetry(res.lastTelemetry);
+    },
+    [firebaseUser, demoMode, pageSize, sortBy, keywordQuery, categoryFilter, fundingFilter, educationFilter]
+  );
+
+  useEffect(() => {
+    if (!firebaseUser || demoMode) return;
+    fetchStoredScholarshipsPage(1, false).catch(() => undefined);
+  }, [firebaseUser, demoMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleCancelScholarshipSearch = async () => {
+    setCancelling(true);
+    const runId = activeRunIdRef.current;
+    if (runId) {
+      apiFetch(`/api/discovery/cancel/${runId}`, { method: 'POST' }).catch(() => undefined);
+    }
+    abortControllerRef.current?.abort();
+  };
+
   const runScholarshipDiscovery = async (override?: {
     naturalQuery?: string;
     query?: string;
     category?: string;
     country?: string;
     state?: string;
+    fetchMore?: boolean;
   }) => {
-    setSearching(true);
+    const fetchMore = Boolean(override?.fetchMore);
+    const runId = `sch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    activeRunIdRef.current = runId;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setCancelling(false);
+
+    if (fetchMore) setFetchingMoreLive(true);
+    else setSearching(true);
+
     setProviderError(null);
     setDemoMode(false);
     const useCat =
@@ -321,14 +439,54 @@ export function ScholarshipHub({
       activePresetCategory ??
       (categoryFilter !== 'All Categories' ? categoryFilter : '');
 
+    setProgress({
+      runId,
+      module: 'scholarships',
+      status: 'running',
+      targetLimit: resultLimit,
+      currentFetched: 0,
+      uniqueCount: 0,
+      duplicatesRemoved: 0,
+      pagesFetched: 0,
+      requestsSent: 0,
+      failedRequests: 0,
+      totalQueries: 1,
+      completedQueries: 0,
+      currentStep: fetchMore ? 'Fetching next Google Search scholarship pages...' : 'Searching multiple scholarship queries & pages...',
+      sourcesUsed: ['Scrapingdog Google Search Scraper'],
+      estimatedCreditsConsumed: 0,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const pollTimer = window.setInterval(() => {
+      apiFetch<{ progress: DiscoveryRunProgress }>(`/api/discovery/progress/${runId}`)
+        .then((res) => {
+          if (res?.progress) setProgress(res.progress);
+        })
+        .catch(() => undefined);
+    }, 700);
+
     try {
       const data = await apiFetch<{
         scholarships: ScholarshipRecord[];
+        newlyFetchedScholarships?: ScholarshipRecord[];
+        page: number;
+        pageSize: number;
+        totalStored: number;
+        totalMatching: number;
+        totalPages: number;
+        hasMoreStored: boolean;
+        canFetchMore: boolean;
         parsedNlq?: Record<string, string> | null;
+        telemetry?: DiscoveryTelemetry;
+        continuation?: DiscoveryContinuation;
         providers?: Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }>;
       }>('/api/discovery/scholarships', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
+          runId,
           naturalQuery: (override?.naturalQuery ?? naturalQuery).trim(),
           query: (override?.query ?? keywordQuery).trim(),
           country: (override?.country ?? country).trim() || 'India',
@@ -339,25 +497,66 @@ export function ScholarshipHub({
           fundingType: fundingFilter !== 'All' ? fundingFilter : '',
           verifyOfficialPages,
           studentProfile: effectiveProfile,
+          resultLimit,
+          expandQueries: expandQueries || resultLimit > 25,
+          fetchMore,
+          continuation: fetchMore ? continuation : null,
+          page: 1,
+          pageSize: Math.max(pageSize, resultLimit),
+          sortBy,
         }),
       });
-      setLiveResults(data.scholarships || []);
+
+      if (fetchMore && data.newlyFetchedScholarships?.length) {
+        setLiveResults((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...data.newlyFetchedScholarships!.filter((x) => !seen.has(x.id))];
+        });
+      } else {
+        setLiveResults(data.scholarships || []);
+      }
+
+      setPage(data.page || 1);
+      setTotalPages(data.totalPages || 1);
+      setTotalStored(data.totalStored || (data.scholarships || []).length);
+      setTotalMatching(data.totalMatching || (data.scholarships || []).length);
+      setHasMoreStored(Boolean(data.hasMoreStored));
+      setCanFetchMore(Boolean(data.canFetchMore));
+      setTelemetry(data.telemetry || null);
+      setContinuation(data.continuation || null);
       setParsedNlq(data.parsedNlq || null);
       const sdAlert = data.providers?.find((p) => p.error);
       if (sdAlert?.error) {
         setProviderError(sdAlert.error);
       }
-      if ((data.scholarships || []).length === 0 && !sdAlert?.error) {
+
+      const newItems = data.newlyFetchedScholarships || data.scholarships || [];
+      if (newItems.length === 0 && !sdAlert?.error) {
         toast('No matching live scholarship pages returned. Try broader keywords or Sample Demo Mode.', 'info');
-      } else if ((data.scholarships || []).length > 0) {
-        toast(`Found ${data.scholarships.length} scholarship listings`, 'success');
+      } else if (newItems.length > 0) {
+        persistScholarshipsToFirestore(firebaseUser, newItems, isAdmin).catch(() => undefined);
+        toast(
+          `Found ${data.telemetry?.uniqueResults ?? newItems.length} unique scholarships (${data.totalStored} stored)`,
+          'success'
+        );
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Scholarship discovery failed';
-      setProviderError(msg);
-      toast('Scholarship search failed', 'error', msg);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        toast('Scholarship search cancelled', 'info');
+        fetchStoredScholarshipsPage(1, false).catch(() => undefined);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Scholarship discovery failed';
+        setProviderError(msg);
+        toast('Scholarship search failed', 'error', msg);
+      }
     } finally {
+      window.clearInterval(pollTimer);
       setSearching(false);
+      setFetchingMoreLive(false);
+      setCancelling(false);
+      setProgress(null);
+      activeRunIdRef.current = null;
+      abortControllerRef.current = null;
     }
   };
 
@@ -1139,7 +1338,47 @@ export function ScholarshipHub({
             Missing amounts or deadlines always show &ldquo;Not specified&rdquo;.
           </span>
         </div>
+
+        <BulkLimitSelector
+          resultLimit={resultLimit}
+          onChangeLimit={(nextLim) => {
+            setResultLimit(nextLim);
+            if (nextLim > pageSize && nextLim <= 100) setPageSize(nextLim);
+          }}
+          expandQueries={expandQueries}
+          onChangeExpandQueries={setExpandQueries}
+          pageSize={pageSize}
+          onChangePageSize={(sz) => {
+            setPageSize(sz);
+            if (totalStored > 0 && !demoMode) fetchStoredScholarshipsPage(1, false, sz).catch(() => undefined);
+          }}
+          sortBy={sortBy}
+          onChangeSortBy={(s) => {
+            setSortBy(s);
+            if (totalStored > 0 && !demoMode) fetchStoredScholarshipsPage(1, false, undefined, s).catch(() => undefined);
+          }}
+          sortOptions={[
+            { value: 'recent', label: 'Most Recent' },
+            { value: 'title_asc', label: 'Title (A-Z)' },
+            { value: 'deadline_asc', label: 'Nearest Deadline' },
+          ]}
+        />
       </form>
+
+      <BulkProgressBanner
+        progress={progress}
+        onCancel={handleCancelScholarshipSearch}
+        cancelling={cancelling}
+      />
+
+      {!demoMode && (
+        <BulkTelemetryBar
+          telemetry={telemetry}
+          displayedCount={filteredScholarships.length}
+          totalStored={totalStored || poolScholarships.length}
+          totalMatching={totalMatching || filteredScholarships.length}
+        />
+      )}
 
       {parsedNlq && Object.keys(parsedNlq).length > 0 && (
         <div className="rounded-xl border border-violet-200 dark:border-violet-900 bg-violet-50/70 dark:bg-violet-950/30 px-4 py-3 text-xs text-violet-900 dark:text-violet-200">
@@ -1204,6 +1443,46 @@ export function ScholarshipHub({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {filteredScholarships.map((s) => renderScholarshipCard(s))}
         </div>
+      )}
+
+      {!demoMode && (
+        <BulkPaginationFooter
+          page={page}
+          totalPages={totalPages}
+          totalStored={totalStored || poolScholarships.length}
+          totalMatching={totalMatching || filteredScholarships.length}
+          hasMoreStored={hasMoreStored}
+          canFetchMore={canFetchMore}
+          loadingMoreStored={loadingMoreStored}
+          fetchingMoreLive={fetchingMoreLive}
+          onPrevPage={() => {
+            if (page > 1) {
+              setLoadingMoreStored(true);
+              fetchStoredScholarshipsPage(page - 1, false).finally(() => setLoadingMoreStored(false));
+            }
+          }}
+          onNextPage={() => {
+            if (page < totalPages) {
+              setLoadingMoreStored(true);
+              fetchStoredScholarshipsPage(page + 1, false).finally(() => setLoadingMoreStored(false));
+            }
+          }}
+          onLoadMoreStored={() => {
+            setLoadingMoreStored(true);
+            fetchStoredScholarshipsPage(page + 1, true).finally(() => setLoadingMoreStored(false));
+          }}
+          onFetchMoreLive={() => runScholarshipDiscovery({ fetchMore: true })}
+          onClearStored={async () => {
+            await apiFetch('/api/discovery/results/scholarships', { method: 'DELETE' });
+            setLiveResults([]);
+            setTotalStored(0);
+            setTotalMatching(0);
+            setHasMoreStored(false);
+            setCanFetchMore(false);
+            setTelemetry(null);
+            toast('Cleared stored scholarships pool', 'info');
+          }}
+        />
       )}
 
       {/* Educational Institutions Lookup inside University section */}

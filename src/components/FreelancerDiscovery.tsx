@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bookmark,
   Briefcase,
+  Camera,
   Download,
   ExternalLink,
   Flag,
@@ -18,15 +19,41 @@ import { DEMO_BUSINESS_LEADS, DEMO_HIRING_OPPORTUNITIES } from '../data/demoData
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../lib/apiClient';
+import { persistLeadsToFirestore } from '../lib/discoveryPersistence';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import type { BusinessLead, HiringOpportunity } from '../types/domain';
+import type {
+  BulkResultLimit,
+  BusinessLead,
+  BusinessPhoto,
+  BusinessPhotoCategory,
+  DiscoveryContinuation,
+  DiscoveryRunProgress,
+  DiscoveryTelemetry,
+  HiringOpportunity,
+  PaginatedDiscoveryStoreResponse,
+} from '../types/domain';
+import {
+  BulkLimitSelector,
+  BulkPaginationFooter,
+  BulkProgressBanner,
+  BulkTelemetryBar,
+} from './BulkSearchControls';
+import {
+  BusinessCardPhotoPreview,
+  BusinessDetailGalleryModal,
+} from './BusinessPhotoGalleryModal';
 import { LeafletMap } from './LeafletMap';
 
 const BUSINESS_CATEGORIES = [
   'Restaurants and cafes',
+  'Cafes and coffee shops',
   'Hotels and hospitality',
+  'Resorts',
+  'Tourist attractions',
+  'Shopping stores and malls',
   'Real estate agencies',
   'Coaching institutes',
+  'Colleges and universities',
   'Schools and colleges',
   'Hospitals and clinics',
   'Gyms and fitness centres',
@@ -107,12 +134,35 @@ export function DiscoverLeadsView({
   const [demoMode, setDemoMode] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [fetchingMoreLive, setFetchingMoreLive] = useState(false);
+  const [loadingMoreStored, setLoadingMoreStored] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [enrichingPlaceId, setEnrichingPlaceId] = useState<string | null>(null);
+  const [loadingPhotosLeadId, setLoadingPhotosLeadId] = useState<string | null>(null);
+  const [loadingMorePhotos, setLoadingMorePhotos] = useState(false);
+  const [galleryInitialIndex, setGalleryInitialIndex] = useState(0);
   const [leads, setLeads] = useState<BusinessLead[]>([]);
   const [providerAlerts, setProviderAlerts] = useState<Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }>>([]);
   const [viewMode, setViewMode] = useState<'list' | 'map'>('list');
   const [selectedLead, setSelectedLead] = useState<BusinessLead | null>(null);
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
+
+  // Bulk & server-side pagination state
+  const [resultLimit, setResultLimit] = useState<BulkResultLimit>(25);
+  const [expandQueries, setExpandQueries] = useState(false);
+  const [pageSize, setPageSize] = useState<number>(25);
+  const [sortBy, setSortBy] = useState<string>('recent');
+  const [page, setPage] = useState<number>(1);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [totalStored, setTotalStored] = useState<number>(0);
+  const [totalMatching, setTotalMatching] = useState<number>(0);
+  const [hasMoreStored, setHasMoreStored] = useState<boolean>(false);
+  const [canFetchMore, setCanFetchMore] = useState<boolean>(false);
+  const [telemetry, setTelemetry] = useState<DiscoveryTelemetry | null>(null);
+  const [continuation, setContinuation] = useState<DiscoveryContinuation | null>(null);
+  const [progress, setProgress] = useState<DiscoveryRunProgress | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     try {
@@ -123,7 +173,59 @@ export function DiscoverLeadsView({
     }
   }, []);
 
-  const executeDiscovery = async (overrideArea?: string) => {
+  const fetchStoredPage = useCallback(
+    async (targetPage: number, append = false, overridePageSize?: number, overrideSort?: string) => {
+      if (!firebaseUser || demoMode) return;
+      const effectiveSize = overridePageSize ?? pageSize;
+      const effectiveSort = overrideSort ?? sortBy;
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        pageSize: String(effectiveSize),
+        sortBy: effectiveSort,
+      });
+      if (businessNameFilter.trim()) params.set('search', businessNameFilter.trim());
+      if (onlyWebsite) params.set('onlyWebsite', 'true');
+      if (onlyEmail) params.set('onlyEmail', 'true');
+      if (onlyPhone) params.set('onlyPhone', 'true');
+      if (minRating > 0) params.set('minRating', String(minRating));
+      if (minReviews > 0) params.set('minReviews', String(minReviews));
+      if (minScore > 0) params.set('minScore', String(minScore));
+
+      const res = await apiFetch<PaginatedDiscoveryStoreResponse<BusinessLead>>(
+        `/api/discovery/results/businesses?${params.toString()}`
+      );
+      setLeads((prev) => {
+        if (!append) return res.items || [];
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...(res.items || []).filter((x) => !seen.has(x.id))];
+      });
+      setPage(res.page || 1);
+      setTotalPages(res.totalPages || 1);
+      setTotalStored(res.totalStored || 0);
+      setTotalMatching(res.totalMatching || 0);
+      setHasMoreStored(Boolean(res.hasMoreStored));
+      if (res.lastTelemetry) setTelemetry(res.lastTelemetry);
+    },
+    [firebaseUser, demoMode, pageSize, sortBy, businessNameFilter, onlyWebsite, onlyEmail, onlyPhone, minRating, minReviews, minScore]
+  );
+
+  useEffect(() => {
+    if (!firebaseUser || demoMode) return;
+    fetchStoredPage(1, false).catch(() => {
+      // ignore initial empty restore
+    });
+  }, [firebaseUser, demoMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleCancelSearch = async () => {
+    setCancelling(true);
+    const runId = activeRunIdRef.current;
+    if (runId) {
+      apiFetch(`/api/discovery/cancel/${runId}`, { method: 'POST' }).catch(() => undefined);
+    }
+    abortControllerRef.current?.abort();
+  };
+
+  const executeDiscovery = async (overrideArea?: string, fetchMore = false) => {
     const activeArea = overrideArea !== undefined ? overrideArea : area;
     if (demoMode) {
       setLeads(
@@ -134,11 +236,50 @@ export function DiscoverLeadsView({
           : DEMO_BUSINESS_LEADS
       );
       setProviderAlerts([]);
+      setTelemetry(null);
+      setTotalStored(DEMO_BUSINESS_LEADS.length);
+      setTotalMatching(DEMO_BUSINESS_LEADS.length);
       toast(activeArea ? `Filtered Sample Demo leads for ${activeArea}` : 'Loaded Sample Demo leads (Jaipur)', 'info');
       return;
     }
 
-    setLoading(true);
+    const runId = `biz_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    activeRunIdRef.current = runId;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setCancelling(false);
+
+    if (fetchMore) setFetchingMoreLive(true);
+    else setLoading(true);
+
+    setProgress({
+      runId,
+      module: 'businesses',
+      status: 'running',
+      targetLimit: resultLimit,
+      currentFetched: 0,
+      uniqueCount: 0,
+      duplicatesRemoved: 0,
+      pagesFetched: 0,
+      requestsSent: 0,
+      failedRequests: 0,
+      totalQueries: 1,
+      completedQueries: 0,
+      currentStep: fetchMore ? 'Fetching subsequent API pages...' : 'Starting multi-page business discovery...',
+      sourcesUsed: [],
+      estimatedCreditsConsumed: 0,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const pollTimer = window.setInterval(() => {
+      apiFetch<{ progress: DiscoveryRunProgress }>(`/api/discovery/progress/${runId}`)
+        .then((res) => {
+          if (res?.progress) setProgress(res.progress);
+        })
+        .catch(() => undefined);
+    }, 700);
+
     try {
       const label = `${category} · ${activeArea ? `${activeArea}, ` : ''}${city} (${service})`;
       const nextHist = [label, ...searchHistory.filter((x) => x !== label)].slice(0, 6);
@@ -147,12 +288,24 @@ export function DiscoverLeadsView({
 
       const data = await apiFetch<{
         leads: BusinessLead[];
+        newlyFetchedLeads?: BusinessLead[];
+        page: number;
+        pageSize: number;
+        totalStored: number;
+        totalMatching: number;
+        totalPages: number;
+        hasMoreStored: boolean;
+        canFetchMore: boolean;
         duplicatesRemoved: number;
         flaggedCount: number;
+        telemetry: DiscoveryTelemetry;
+        continuation: DiscoveryContinuation;
         providers: Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }>;
       }>('/api/discovery/businesses', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
+          runId,
           query: queryText,
           country,
           state,
@@ -163,26 +316,65 @@ export function DiscoverLeadsView({
           service,
           includeOsm,
           includeFoursquare: true,
+          resultLimit,
+          expandQueries: expandQueries || resultLimit > 25,
+          fetchMore,
+          continuation: fetchMore ? continuation : null,
+          page: 1,
+          pageSize: Math.max(pageSize, resultLimit),
+          sortBy,
         }),
       });
 
-      setLeads(data.leads || []);
-      setProviderAlerts(data.providers || []);
-      if (data.leads?.length > 0) {
-        toast(`Found ${data.leads.length} potential business leads`, 'success');
+      if (fetchMore && data.newlyFetchedLeads?.length) {
+        setLeads((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...data.newlyFetchedLeads!.filter((x) => !seen.has(x.id))];
+        });
       } else {
-        toast('Search completed with 0 live results', 'info', 'Check provider configuration or toggle Sample Demo Mode to preview.');
+        setLeads(data.leads || []);
+      }
+      setPage(data.page || 1);
+      setTotalPages(data.totalPages || 1);
+      setTotalStored(data.totalStored || (data.leads || []).length);
+      setTotalMatching(data.totalMatching || (data.leads || []).length);
+      setHasMoreStored(Boolean(data.hasMoreStored));
+      setCanFetchMore(Boolean(data.canFetchMore));
+      setTelemetry(data.telemetry || null);
+      setContinuation(data.continuation || null);
+      setProviderAlerts(data.providers || []);
+
+      const newItems = data.newlyFetchedLeads || data.leads || [];
+      if (newItems.length > 0) {
+        persistLeadsToFirestore(firebaseUser, newItems).catch(() => undefined);
+        toast(
+          `Fetched ${data.telemetry?.uniqueResults ?? newItems.length} unique leads (${data.totalStored} stored)`,
+          'success'
+        );
+      } else {
+        toast('Search completed with 0 new live results', 'info', 'Check provider configuration or toggle Sample Demo Mode to preview.');
       }
     } catch (err) {
-      toast('Discovery search failed', 'error', err instanceof Error ? err.message : undefined);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        toast('Search cancelled', 'info');
+        fetchStoredPage(1, false).catch(() => undefined);
+      } else {
+        toast('Discovery search failed', 'error', err instanceof Error ? err.message : undefined);
+      }
     } finally {
+      window.clearInterval(pollTimer);
       setLoading(false);
+      setFetchingMoreLive(false);
+      setCancelling(false);
+      setProgress(null);
+      activeRunIdRef.current = null;
+      abortControllerRef.current = null;
     }
   };
 
   const runSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    await executeDiscovery();
+    await executeDiscovery(undefined, false);
   };
 
   const exploreNextLocality = async () => {
@@ -293,6 +485,9 @@ export function DiscoverLeadsView({
       }
       const mergeLead = (item: BusinessLead): BusinessLead => ({
         ...item,
+        dataId: res.details?.dataId || item.dataId,
+        providerId: res.details?.providerId || item.providerId,
+        mainPhoto: res.details?.mainPhoto || item.mainPhoto,
         address: res.details?.address || item.address,
         website: res.details?.website || item.website,
         hasWebsite: Boolean(res.details?.website || item.website),
@@ -313,6 +508,130 @@ export function DiscoverLeadsView({
       setEnrichingPlaceId(null);
     }
   };
+
+  const handleFetchLeadPhotos = useCallback(
+    async (
+      lead: BusinessLead,
+      options?: {
+        categoryId?: string;
+        nextPageToken?: string;
+        append?: boolean;
+        forceRefresh?: boolean;
+      }
+    ) => {
+      if (lead.isDemo) return;
+      const isAppending = Boolean(options?.append && options?.nextPageToken);
+      if (isAppending) {
+        if (loadingMorePhotos) return;
+        setLoadingMorePhotos(true);
+      } else {
+        if (loadingPhotosLeadId === lead.id) return;
+        setLoadingPhotosLeadId(lead.id);
+      }
+
+      try {
+        const res = await apiFetch<{
+          configured: boolean;
+          enabled: boolean;
+          cached: boolean;
+          dataId: string;
+          photos: BusinessPhoto[];
+          categories: BusinessPhotoCategory[];
+          totalPhotos: number | null;
+          nextPageToken: string | null;
+          error?: string;
+          resolvedPlaceDetails?: Partial<BusinessLead>;
+        }>('/api/discovery/businesses/photos', {
+          method: 'POST',
+          body: JSON.stringify({
+            leadId: lead.id,
+            dataId: lead.dataId,
+            providerId: lead.providerId,
+            businessName: lead.businessName,
+            city: lead.city || city,
+            country: lead.country || country,
+            categoryId: options?.categoryId,
+            nextPageToken: options?.nextPageToken,
+            forceRefresh: options?.forceRefresh,
+          }),
+        });
+
+        const mergePhotosIntoLead = (item: BusinessLead): BusinessLead => {
+          const existingPhotos = item.photos || [];
+          const incoming = res.photos || [];
+          let nextPhotos: BusinessPhoto[];
+          if (isAppending) {
+            const seen = new Set(existingPhotos.map((p) => p.imageUrl));
+            nextPhotos = [...existingPhotos, ...incoming.filter((p) => !seen.has(p.imageUrl))];
+          } else {
+            nextPhotos = incoming;
+          }
+
+          const resolved = res.resolvedPlaceDetails;
+          return {
+            ...item,
+            dataId: res.dataId || resolved?.dataId || item.dataId,
+            providerId: resolved?.providerId || item.providerId,
+            address: resolved?.address || item.address,
+            website: resolved?.website || item.website,
+            hasWebsite: Boolean(resolved?.website || item.website),
+            publicPhone: resolved?.publicPhone || item.publicPhone,
+            rating: resolved?.rating ?? item.rating,
+            reviewCount: resolved?.reviewCount ?? item.reviewCount,
+            openingHours: resolved?.openingHours?.length ? resolved.openingHours : item.openingHours,
+            mainPhoto:
+              nextPhotos[0]?.thumbnailUrl ||
+              nextPhotos[0]?.imageUrl ||
+              resolved?.mainPhoto ||
+              item.mainPhoto,
+            photos: nextPhotos,
+            photoCount: res.totalPhotos ?? Math.max(nextPhotos.length, item.photoCount || 0),
+            photoCategories: res.categories?.length ? res.categories : item.photoCategories,
+            photosNextPageToken: res.nextPageToken,
+            photosCategoryId: options?.categoryId ?? null,
+            photosLoaded: true,
+            photosFetchedAt: new Date().toISOString(),
+            photosError: res.error && nextPhotos.length === 0 ? res.error : undefined,
+          };
+        };
+
+        setLeads((prev) => prev.map((l) => (l.id === lead.id ? mergePhotosIntoLead(l) : l)));
+        setSelectedLead((prev) => (prev && prev.id === lead.id ? mergePhotosIntoLead(prev) : prev));
+
+        if (!res.configured) {
+          toast(
+            'Google Maps Photos API not configured',
+            'info',
+            'Configure GOOGLE_MAPS_PHOTOS_API in server secrets or Admin Data Sources.'
+          );
+        } else if (res.error && res.photos.length === 0) {
+          toast('No Google Maps photos returned', 'info', res.error);
+        } else if (isAppending && res.photos.length > 0) {
+          toast(`Loaded ${res.photos.length} more photos`, 'success');
+        }
+      } catch (err) {
+        toast('Photo lookup failed', 'error', err instanceof Error ? err.message : undefined);
+      } finally {
+        if (isAppending) {
+          setLoadingMorePhotos(false);
+        } else {
+          setLoadingPhotosLeadId(null);
+        }
+      }
+    },
+    [city, country, loadingMorePhotos, loadingPhotosLeadId, toast]
+  );
+
+  const openLeadDetails = useCallback(
+    (lead: BusinessLead, initialIndex = 0) => {
+      setGalleryInitialIndex(initialIndex);
+      setSelectedLead(lead);
+      if (!lead.isDemo && !lead.photosLoaded) {
+        handleFetchLeadPhotos(lead).catch(() => undefined);
+      }
+    },
+    [handleFetchLeadPhotos]
+  );
 
   const handleEnrichEmail = async (lead: BusinessLead) => {
     if (!lead.website) {
@@ -588,6 +907,33 @@ export function DiscoverLeadsView({
           </div>
         </div>
 
+        <BulkLimitSelector
+          resultLimit={resultLimit}
+          onChangeLimit={(nextLim) => {
+            setResultLimit(nextLim);
+            if (nextLim > pageSize && nextLim <= 100) setPageSize(nextLim);
+          }}
+          expandQueries={expandQueries}
+          onChangeExpandQueries={setExpandQueries}
+          pageSize={pageSize}
+          onChangePageSize={(sz) => {
+            setPageSize(sz);
+            if (totalStored > 0 && !demoMode) fetchStoredPage(1, false, sz).catch(() => undefined);
+          }}
+          sortBy={sortBy}
+          onChangeSortBy={(s) => {
+            setSortBy(s);
+            if (totalStored > 0 && !demoMode) fetchStoredPage(1, false, undefined, s).catch(() => undefined);
+          }}
+          sortOptions={[
+            { value: 'recent', label: 'Most Recent' },
+            { value: 'score_desc', label: 'Opportunity Score' },
+            { value: 'rating_desc', label: 'Highest Rating' },
+            { value: 'reviews_desc', label: 'Most Reviews' },
+            { value: 'title_asc', label: 'Name (A-Z)' },
+          ]}
+        />
+
         {searchHistory.length > 0 && (
           <div className="pt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>Recent:</span>
@@ -599,6 +945,21 @@ export function DiscoverLeadsView({
           </div>
         )}
       </form>
+
+      <BulkProgressBanner
+        progress={progress}
+        onCancel={handleCancelSearch}
+        cancelling={cancelling}
+      />
+
+      {!demoMode && (
+        <BulkTelemetryBar
+          telemetry={telemetry}
+          displayedCount={filtered.length}
+          totalStored={totalStored}
+          totalMatching={totalMatching || filtered.length}
+        />
+      )}
 
       {/* Honest Provider Status Alerts */}
       {providerAlerts.some((p) => !p.configured || p.error) && (
@@ -651,7 +1012,7 @@ export function DiscoverLeadsView({
           </p>
         </div>
       ) : viewMode === 'map' ? (
-        <LeafletMap leads={filtered} onSelectLead={(l) => setSelectedLead(l)} heightClass="h-[520px]" />
+        <LeafletMap leads={filtered} onSelectLead={(l) => openLeadDetails(l, 0)} heightClass="h-[520px]" />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {filtered.map((lead) => (
@@ -660,6 +1021,13 @@ export function DiscoverLeadsView({
               className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-5 flex flex-col justify-between"
             >
               <div>
+                <BusinessCardPhotoPreview
+                  lead={lead}
+                  loadingPhotos={loadingPhotosLeadId === lead.id}
+                  onOpenGallery={(idx = 0) => openLeadDetails(lead, idx)}
+                  onLoadPhotos={() => handleFetchLeadPhotos(lead)}
+                />
+
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -769,10 +1137,18 @@ export function DiscoverLeadsView({
                   <Plus className="w-3.5 h-3.5" /> CRM
                 </button>
                 <button
-                  onClick={() => setSelectedLead(lead)}
-                  className="px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                  type="button"
+                  onClick={() => openLeadDetails(lead, 0)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-xs font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Details
+                  <Camera className="w-3.5 h-3.5" /> View Photos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openLeadDetails(lead, 0)}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  View Details
                 </button>
                 {lead.website && !lead.publicEmail && (
                   <button
@@ -805,68 +1181,71 @@ export function DiscoverLeadsView({
         </div>
       )}
 
-      {/* Details Modal */}
+      {!demoMode && (
+        <BulkPaginationFooter
+          page={page}
+          totalPages={totalPages}
+          totalStored={totalStored}
+          totalMatching={totalMatching || filtered.length}
+          hasMoreStored={hasMoreStored}
+          canFetchMore={canFetchMore}
+          loadingMoreStored={loadingMoreStored}
+          fetchingMoreLive={fetchingMoreLive}
+          onPrevPage={() => {
+            if (page > 1) {
+              setLoadingMoreStored(true);
+              fetchStoredPage(page - 1, false).finally(() => setLoadingMoreStored(false));
+            }
+          }}
+          onNextPage={() => {
+            if (page < totalPages) {
+              setLoadingMoreStored(true);
+              fetchStoredPage(page + 1, false).finally(() => setLoadingMoreStored(false));
+            }
+          }}
+          onLoadMoreStored={() => {
+            setLoadingMoreStored(true);
+            fetchStoredPage(page + 1, true).finally(() => setLoadingMoreStored(false));
+          }}
+          onFetchMoreLive={() => executeDiscovery(undefined, true)}
+          onClearStored={async () => {
+            await apiFetch('/api/discovery/results/businesses', { method: 'DELETE' });
+            setLeads([]);
+            setTotalStored(0);
+            setTotalMatching(0);
+            setHasMoreStored(false);
+            setCanFetchMore(false);
+            setTelemetry(null);
+            toast('Cleared stored business leads pool', 'info');
+          }}
+        />
+      )}
+
+      {/* Business Details & Photo Gallery Modal */}
       {selectedLead && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto">
-          <div className="max-w-lg w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-xs text-slate-500">{selectedLead.category} · {selectedLead.source}</p>
-                <h3 className="text-xl font-bold text-[#0B1221] dark:text-white">{selectedLead.businessName}</h3>
-              </div>
-              <button onClick={() => setSelectedLead(null)} className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer">
-                Close
-              </button>
-            </div>
-            <div className="text-sm space-y-2 text-slate-600 dark:text-slate-300">
-              <p className="text-xs font-semibold text-slate-900 dark:text-white">Verified Provider Facts</p>
-              <p><strong>Address:</strong> {selectedLead.address || selectedLead.location || 'Not available'}</p>
-              <p><strong>Website:</strong> {selectedLead.website || 'Not available'}</p>
-              <p><strong>Phone:</strong> {selectedLead.publicPhone || 'Not available'}</p>
-              <p><strong>Email:</strong> {selectedLead.publicEmail || 'Not available'}</p>
-              <p>
-                <strong>Rating &amp; Reviews:</strong>{' '}
-                {selectedLead.rating != null ? `${selectedLead.rating.toFixed(1)} (${selectedLead.reviewCount ?? 0} reviews)` : 'Not available'}
-              </p>
-              {selectedLead.openingHours && selectedLead.openingHours.length > 0 && (
-                <div>
-                  <strong>Opening Hours:</strong>
-                  <ul className="mt-1 text-xs space-y-0.5 text-slate-500 dark:text-slate-400">
-                    {selectedLead.openingHours.map((h) => (
-                      <li key={h}>{h}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {selectedLead.latitude && selectedLead.longitude && (
-                <p className="font-mono text-xs tabular-nums">
-                  Coordinates: {selectedLead.latitude.toFixed(5)}, {selectedLead.longitude.toFixed(5)}
-                </p>
-              )}
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1">
-                <p className="text-xs font-semibold text-blue-600 dark:text-blue-400">AI-Suggested Potential Opportunity</p>
-                <p>{selectedLead.aiExplanation}</p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              {!selectedLead.isDemo && (
-                <button
-                  onClick={() => handleEnrichPlace(selectedLead)}
-                  disabled={enrichingPlaceId === selectedLead.id}
-                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {enrichingPlaceId === selectedLead.id ? 'Enriching...' : 'Enrich via Places API'}
-                </button>
-              )}
-              <button
-                onClick={() => setSelectedLead(null)}
-                className="ml-auto px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
+        <BusinessDetailGalleryModal
+          lead={selectedLead}
+          initialPhotoIndex={galleryInitialIndex}
+          loadingPhotos={loadingPhotosLeadId === selectedLead.id}
+          loadingMorePhotos={loadingMorePhotos}
+          enrichingPlace={enrichingPlaceId === selectedLead.id}
+          onClose={() => setSelectedLead(null)}
+          onFetchPhotos={(forceRefresh) => handleFetchLeadPhotos(selectedLead, { forceRefresh })}
+          onLoadMorePhotos={(categoryId) =>
+            selectedLead.photosNextPageToken
+              ? handleFetchLeadPhotos(selectedLead, {
+                  categoryId,
+                  nextPageToken: selectedLead.photosNextPageToken,
+                  append: true,
+                })
+              : undefined
+          }
+          onSelectCategory={(categoryId) =>
+            handleFetchLeadPhotos(selectedLead, { categoryId, forceRefresh: true })
+          }
+          onEnrichPlace={handleEnrichPlace}
+          onAnalyzeLead={onAnalyzeLead}
+        />
       )}
     </div>
   );

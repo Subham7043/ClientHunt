@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bell,
@@ -27,14 +27,26 @@ import { DEMO_JOB_LISTINGS } from '../data/demoData';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../lib/apiClient';
+import { persistJobsToFirestore } from '../lib/discoveryPersistence';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
+  BulkResultLimit,
+  DiscoveryContinuation,
+  DiscoveryRunProgress,
+  DiscoveryTelemetry,
   JobAlert,
   JobApplication,
   JobListing,
   JobMatchAnalysis,
+  PaginatedDiscoveryStoreResponse,
   SavedJob,
 } from '../types/domain';
+import {
+  BulkLimitSelector,
+  BulkPaginationFooter,
+  BulkProgressBanner,
+  BulkTelemetryBar,
+} from './BulkSearchControls';
 
 const JOB_CATEGORIES = [
   'All Categories',
@@ -102,11 +114,31 @@ export function JobDiscoveryHub({
   const [demoMode, setDemoMode] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [fetchingMoreLive, setFetchingMoreLive] = useState(false);
+  const [loadingMoreStored, setLoadingMoreStored] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [jobs, setJobs] = useState<JobListing[]>([]);
   const [providerAlerts, setProviderAlerts] = useState<
     Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }>
   >([]);
   const [dedupStats, setDedupStats] = useState<{ duplicatesRemoved: number; flaggedCount: number } | null>(null);
+
+  // Bulk & server-side pagination state
+  const [resultLimit, setResultLimit] = useState<BulkResultLimit>(25);
+  const [expandQueries, setExpandQueries] = useState(false);
+  const [pageSize, setPageSize] = useState<number>(25);
+  const [sortBy, setSortBy] = useState<string>('recent');
+  const [page, setPage] = useState<number>(1);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [totalStored, setTotalStored] = useState<number>(0);
+  const [totalMatching, setTotalMatching] = useState<number>(0);
+  const [hasMoreStored, setHasMoreStored] = useState<boolean>(false);
+  const [canFetchMore, setCanFetchMore] = useState<boolean>(false);
+  const [telemetry, setTelemetry] = useState<DiscoveryTelemetry | null>(null);
+  const [continuation, setContinuation] = useState<DiscoveryContinuation | null>(null);
+  const [progress, setProgress] = useState<DiscoveryRunProgress | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Firestore synced personal records
   const [savedJobs, setSavedJobs] = useState<SavedJob[]>([]);
@@ -150,51 +182,195 @@ export function JobDiscoveryHub({
     };
   }, [firebaseUser]);
 
-  const runSearch = async (e?: React.FormEvent, overrides?: { query?: string; workMode?: string; employmentType?: string }) => {
+  const fetchStoredPage = useCallback(
+    async (targetPage: number, append = false, overridePageSize?: number, overrideSort?: string) => {
+      if (!firebaseUser || demoMode) return;
+      const effectiveSize = overridePageSize ?? pageSize;
+      const effectiveSort = overrideSort ?? sortBy;
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        pageSize: String(effectiveSize),
+        sortBy: effectiveSort,
+      });
+      if (workMode !== 'All') params.set('workMode', workMode);
+      if (employmentType !== 'All') params.set('employmentType', employmentType);
+      if (sourceFilter !== 'All') params.set('sourceProvider', sourceFilter);
+      if (salaryPresentOnly) params.set('salaryPresentOnly', 'true');
+
+      const res = await apiFetch<PaginatedDiscoveryStoreResponse<JobListing>>(
+        `/api/discovery/results/jobs?${params.toString()}`
+      );
+      setJobs((prev) => {
+        if (!append) return res.items || [];
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...(res.items || []).filter((x) => !seen.has(x.id))];
+      });
+      setPage(res.page || 1);
+      setTotalPages(res.totalPages || 1);
+      setTotalStored(res.totalStored || 0);
+      setTotalMatching(res.totalMatching || 0);
+      setHasMoreStored(Boolean(res.hasMoreStored));
+      if (res.lastTelemetry) setTelemetry(res.lastTelemetry);
+    },
+    [firebaseUser, demoMode, pageSize, sortBy, workMode, employmentType, sourceFilter, salaryPresentOnly]
+  );
+
+  useEffect(() => {
+    if (!firebaseUser || demoMode) return;
+    fetchStoredPage(1, false).catch(() => undefined);
+  }, [firebaseUser, demoMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleCancelSearch = async () => {
+    setCancelling(true);
+    const runId = activeRunIdRef.current;
+    if (runId) {
+      apiFetch(`/api/discovery/cancel/${runId}`, { method: 'POST' }).catch(() => undefined);
+    }
+    abortControllerRef.current?.abort();
+  };
+
+  const runSearch = async (
+    e?: React.FormEvent,
+    overrides?: { query?: string; workMode?: string; employmentType?: string; fetchMore?: boolean }
+  ) => {
     if (e) e.preventDefault();
+    const fetchMore = Boolean(overrides?.fetchMore);
     if (demoMode) {
       setJobs(DEMO_JOB_LISTINGS);
       setProviderAlerts([]);
       setDedupStats(null);
+      setTelemetry(null);
+      setTotalStored(DEMO_JOB_LISTINGS.length);
+      setTotalMatching(DEMO_JOB_LISTINGS.length);
       toast('Loaded Sample Demo jobs (Google Jobs & LinkedIn Jobs samples)', 'info');
       return;
     }
 
     const activeQuery = overrides?.query || queryText || (category !== 'All Categories' ? category : 'Software Developer');
     const locationStr = [cityFilter, stateFilter, country].filter(Boolean).join(', ');
-    setLoading(true);
+    const runId = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    activeRunIdRef.current = runId;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setCancelling(false);
+
+    if (fetchMore) setFetchingMoreLive(true);
+    else setLoading(true);
+
+    setProgress({
+      runId,
+      module: 'jobs',
+      status: 'running',
+      targetLimit: resultLimit,
+      currentFetched: 0,
+      uniqueCount: 0,
+      duplicatesRemoved: 0,
+      pagesFetched: 0,
+      requestsSent: 0,
+      failedRequests: 0,
+      totalQueries: 1,
+      completedQueries: 0,
+      currentStep: fetchMore ? 'Fetching next job pages (token & page pagination)...' : 'Starting multi-page job discovery...',
+      sourcesUsed: [],
+      estimatedCreditsConsumed: 0,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const pollTimer = window.setInterval(() => {
+      apiFetch<{ progress: DiscoveryRunProgress }>(`/api/discovery/progress/${runId}`)
+        .then((res) => {
+          if (res?.progress) setProgress(res.progress);
+        })
+        .catch(() => undefined);
+    }, 700);
+
     try {
       const data = await apiFetch<{
         jobs: JobListing[];
+        newlyFetchedJobs?: JobListing[];
+        page: number;
+        pageSize: number;
+        totalStored: number;
+        totalMatching: number;
+        totalPages: number;
+        hasMoreStored: boolean;
+        canFetchMore: boolean;
         duplicatesRemoved: number;
         flaggedCount: number;
+        telemetry: DiscoveryTelemetry;
+        continuation: DiscoveryContinuation;
         providers: Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }>;
       }>('/api/discovery/jobs', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
+          runId,
           query: activeQuery,
           category: category === 'All Categories' ? '' : category,
           country,
           location: locationStr,
+          workMode: overrides?.workMode || workMode,
+          employmentType: overrides?.employmentType || employmentType,
           includeGoogleJobs,
           includeLinkedInJobs,
+          resultLimit,
+          expandQueries: expandQueries || resultLimit > 25,
+          fetchMore,
+          continuation: fetchMore ? continuation : null,
+          page: 1,
+          pageSize: Math.max(pageSize, resultLimit),
+          sortBy,
         }),
       });
-      setJobs(data.jobs || []);
+
+      if (fetchMore && data.newlyFetchedJobs?.length) {
+        setJobs((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...data.newlyFetchedJobs!.filter((x) => !seen.has(x.id))];
+        });
+      } else {
+        setJobs(data.jobs || []);
+      }
+      setPage(data.page || 1);
+      setTotalPages(data.totalPages || 1);
+      setTotalStored(data.totalStored || (data.jobs || []).length);
+      setTotalMatching(data.totalMatching || (data.jobs || []).length);
+      setHasMoreStored(Boolean(data.hasMoreStored));
+      setCanFetchMore(Boolean(data.canFetchMore));
+      setTelemetry(data.telemetry || null);
+      setContinuation(data.continuation || null);
       setProviderAlerts(data.providers || []);
       setDedupStats({
         duplicatesRemoved: data.duplicatesRemoved || 0,
         flaggedCount: data.flaggedCount || 0,
       });
-      if ((data.jobs || []).length > 0) {
-        toast(`Found ${data.jobs.length} active hiring listings`, 'success');
+
+      const newItems = data.newlyFetchedJobs || data.jobs || [];
+      if (newItems.length > 0) {
+        persistJobsToFirestore(firebaseUser, newItems).catch(() => undefined);
+        toast(
+          `Found ${data.telemetry?.uniqueResults ?? newItems.length} unique jobs (${data.totalStored} stored)`,
+          'success'
+        );
       } else {
-        toast('Search returned 0 live listings', 'info', 'Check provider credentials or toggle Sample Demo Mode.');
+        toast('Search returned 0 new live listings', 'info', 'Check provider credentials or toggle Sample Demo Mode.');
       }
     } catch (err) {
-      toast('Job discovery failed', 'error', err instanceof Error ? err.message : undefined);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        toast('Job search cancelled', 'info');
+        fetchStoredPage(1, false).catch(() => undefined);
+      } else {
+        toast('Job discovery failed', 'error', err instanceof Error ? err.message : undefined);
+      }
     } finally {
+      window.clearInterval(pollTimer);
       setLoading(false);
+      setFetchingMoreLive(false);
+      setCancelling(false);
+      setProgress(null);
+      activeRunIdRef.current = null;
+      abortControllerRef.current = null;
     }
   };
 
@@ -716,7 +892,47 @@ export function JobDiscoveryHub({
                 {loading ? 'Searching Jobs...' : demoMode ? 'Load Sample Jobs' : 'Search Jobs'}
               </button>
             </div>
+
+            <BulkLimitSelector
+              resultLimit={resultLimit}
+              onChangeLimit={(nextLim) => {
+                setResultLimit(nextLim);
+                if (nextLim > pageSize && nextLim <= 100) setPageSize(nextLim);
+              }}
+              expandQueries={expandQueries}
+              onChangeExpandQueries={setExpandQueries}
+              pageSize={pageSize}
+              onChangePageSize={(sz) => {
+                setPageSize(sz);
+                if (totalStored > 0 && !demoMode) fetchStoredPage(1, false, sz).catch(() => undefined);
+              }}
+              sortBy={sortBy}
+              onChangeSortBy={(s) => {
+                setSortBy(s);
+                if (totalStored > 0 && !demoMode) fetchStoredPage(1, false, undefined, s).catch(() => undefined);
+              }}
+              sortOptions={[
+                { value: 'recent', label: 'Most Recent' },
+                { value: 'title_asc', label: 'Job Title (A-Z)' },
+                { value: 'company_asc', label: 'Company (A-Z)' },
+              ]}
+            />
           </form>
+
+          <BulkProgressBanner
+            progress={progress}
+            onCancel={handleCancelSearch}
+            cancelling={cancelling}
+          />
+
+          {!demoMode && (
+            <BulkTelemetryBar
+              telemetry={telemetry}
+              displayedCount={filteredJobs.length}
+              totalStored={totalStored}
+              totalMatching={totalMatching || filteredJobs.length}
+            />
+          )}
 
           {providerAlerts.some((p) => !p.configured || p.error) && (
             <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-4 space-y-2">
@@ -768,6 +984,46 @@ export function JobDiscoveryHub({
             tab === 'recommended'
               ? [...filteredJobs].sort((a, b) => (matchMap[b.id]?.overallScore || 0) - (matchMap[a.id]?.overallScore || 0))
               : filteredJobs
+          )}
+
+          {!demoMode && (
+            <BulkPaginationFooter
+              page={page}
+              totalPages={totalPages}
+              totalStored={totalStored}
+              totalMatching={totalMatching || filteredJobs.length}
+              hasMoreStored={hasMoreStored}
+              canFetchMore={canFetchMore}
+              loadingMoreStored={loadingMoreStored}
+              fetchingMoreLive={fetchingMoreLive}
+              onPrevPage={() => {
+                if (page > 1) {
+                  setLoadingMoreStored(true);
+                  fetchStoredPage(page - 1, false).finally(() => setLoadingMoreStored(false));
+                }
+              }}
+              onNextPage={() => {
+                if (page < totalPages) {
+                  setLoadingMoreStored(true);
+                  fetchStoredPage(page + 1, false).finally(() => setLoadingMoreStored(false));
+                }
+              }}
+              onLoadMoreStored={() => {
+                setLoadingMoreStored(true);
+                fetchStoredPage(page + 1, true).finally(() => setLoadingMoreStored(false));
+              }}
+              onFetchMoreLive={() => runSearch(undefined, { fetchMore: true })}
+              onClearStored={async () => {
+                await apiFetch('/api/discovery/results/jobs', { method: 'DELETE' });
+                setJobs([]);
+                setTotalStored(0);
+                setTotalMatching(0);
+                setHasMoreStored(false);
+                setCanFetchMore(false);
+                setTelemetry(null);
+                toast('Cleared stored jobs pool', 'info');
+              }}
+            />
           )}
         </>
       )}
