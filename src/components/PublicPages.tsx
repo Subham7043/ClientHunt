@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  ArrowUpRight,
+  Camera,
   Check,
-  ChevronDown,
-  ChevronUp,
   ExternalLink,
   List,
   MapPin,
@@ -78,457 +78,762 @@ function HomePage({
   onEnterDashboard: () => void;
   isSignedIn: boolean;
 }) {
-  const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [heroTab, setHeroTab] = useState<'maps' | 'hiring' | 'pitch'>('maps');
+  const [heroLocality, setHeroLocality] = useState<'All Jaipur' | 'Malviya Nagar' | 'C-Scheme'>('All Jaipur');
+  const [pitchChannel, setPitchChannel] = useState<'Email' | 'Instagram DM' | 'WhatsApp'>('Email');
+  const [bentoCategory, setBentoCategory] = useState<'Hotels & Resorts' | 'Cafes & Dining' | 'Retail & Malls' | 'Coaching & EdTech'>('Hotels & Resorts');
   const [imgErrorHero, setImgErrorHero] = useState(false);
-  const [imgErrorJaipur, setImgErrorJaipur] = useState(false);
+  const [imgErrorHospitality, setImgErrorHospitality] = useState(false);
 
-  const faqs = [
-    {
-      q: 'How does ClientHunt AI separate potential business leads from real hiring posts?',
-      a: 'ClientHunt AI uses two distinct engines. Business Lead Discovery surfaces local businesses from Google Maps and OpenStreetMap and labels service ideas clearly as AI-suggested opportunities without claiming they are hiring. Explicit Hiring Detection scans public job boards and search posts and uses Gemini to verify genuine freelance intent.',
+  const sampleLeads = DEMO_BUSINESS_LEADS.filter((lead) =>
+    heroLocality === 'All Jaipur'
+      ? true
+      : lead.location.toLowerCase().includes(heroLocality.toLowerCase())
+  ).slice(0, 3);
+
+  const sampleHiring = DEMO_HIRING_OPPORTUNITIES.slice(0, 3);
+
+  const pitchDraftByChannel: Record<'Email' | 'Instagram DM' | 'WhatsApp', { subject: string; body: string }> = {
+    Email: {
+      subject: 'Online enquiry flow & local search photos for Vidyapeeth Apex Coaching',
+      body: 'Hi team — noticed your Malviya Nagar listing holds a 4.7 rating across 312 reviews, while prospective students currently have no dedicated inquiry landing page. I put together a 2-page batch calendar & inquiry concept tailored for Jaipur admissions.',
     },
-    {
-      q: 'Does ClientHunt AI automatically send cold emails or spam DMs?',
-      a: 'No. ClientHunt AI generates evidence-backed, editable outreach drafts for Email, Instagram DM, LinkedIn, and WhatsApp. You review, customize, copy, and send messages manually through your preferred channel.',
+    'Instagram DM': {
+      subject: 'Direct Message · Malviya Nagar Coaching Lead',
+      body: 'Hello Vidyapeeth team! Saw your strong student reviews in Malviya Nagar. If you are planning admissions reels or a quick inquiry page before the next batch, happy to share 3 concrete content ideas.',
     },
-    {
-      q: 'Which regions does ClientHunt AI support?',
-      a: 'Our discovery presets are tuned first for Jaipur and Rajasthan (C-Scheme, Malviya Nagar, Vaishali Nagar, Mansarovar, Bani Park, Udaipur, Jodhpur) and work seamlessly across India and international markets.',
+    WhatsApp: {
+      subject: 'WhatsApp Follow-up · Verified Public Listing',
+      body: 'Hi — reaching out after reviewing your public Google listing in Malviya Nagar. We help Jaipur institutes turn high map ratings into direct student demo bookings without ad bloat. Would a 5-minute walkthrough help?',
     },
-    {
-      q: 'Can businesses also hire freelancers directly on ClientHunt AI?',
-      a: 'Yes. Verified business accounts can publish freelance project briefs, review incoming proposals and portfolios, shortlist candidates, and message applicants directly inside the workspace.',
+  };
+
+  const categoryInsights: Record<
+    'Hotels & Resorts' | 'Cafes & Dining' | 'Retail & Malls' | 'Coaching & EdTech',
+    { scope: string; signal: string; route: PublicPageRoute }
+  > = {
+    'Hotels & Resorts': {
+      scope: 'Pulls Maps listings, verified Places hours, and paginated property photo galleries via data_id.',
+      signal: 'Spot properties with strong guest reviews but outdated booking websites or missing visual storytelling.',
+      route: 'businesses',
     },
-  ];
+    'Cafes & Dining': {
+      scope: 'Covers C-Scheme, Vaishali Nagar, Raja Park, and MI Road eateries with storefront photo previews.',
+      signal: 'Identify fast-growing hospitality spots ready for short-form video reels, menu sites, or local SEO.',
+      route: 'businesses',
+    },
+    'Retail & Malls': {
+      scope: 'Surfaces regional shopping centers, boutiques, and jewelry showrooms with direct contact filters.',
+      signal: 'Filter storefronts with phone numbers and zero active e-commerce or catalog landing pages.',
+      route: 'businesses',
+    },
+    'Coaching & EdTech': {
+      scope: 'Maps local test-prep institutes, colleges, and training centers across Jaipur and India.',
+      signal: 'Pair public rating momentum with admission-season outreach for web, branding, and lead forms.',
+      route: 'businesses',
+    },
+  };
 
   return (
-    <div className="bg-white dark:bg-[#0B1221] text-slate-900 dark:text-slate-100">
-      {/* Hero Section */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-14 pb-20 lg:pt-20 lg:pb-24">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-stretch">
-          <div className="lg:col-span-6 flex flex-col justify-center">
-            <p className="text-xs font-medium tracking-wide text-blue-600 dark:text-blue-400 mb-3">
-              Jaipur · Rajasthan · India & Global Client Discovery
-            </p>
-            <h1 className="text-[clamp(2.25rem,4vw,3.65rem)] font-extrabold tracking-tight leading-[1.08] text-[#0B1221] dark:text-white text-balance">
-              Stop Searching for Clients. Start Finding Them.
-            </h1>
-            <p className="mt-5 text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-              Discover local businesses that need digital services, detect explicit freelance hiring posts in real time, analyze public online presence with Gemini, and manage every pitch from discovery to closed deal.
-            </p>
+    <div className="bg-[#FAFAFC] dark:bg-[#080B14] text-slate-900 dark:text-slate-100">
+      {/* 1. Architectural Hero + Interactive Product-As-Hero Workbench */}
+      <section className="relative overflow-hidden border-b border-slate-200/80 dark:border-white/[0.08]">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-arch-grid [mask-image:radial-gradient(ellipse_80%_70%_at_50%_15%,#000_55%,transparent_100%)]"
+        />
 
-            <div className="mt-8 flex flex-wrap items-center gap-3">
-              <button
-                onClick={() => onNavigate('opportunities')}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Explore Opportunities
-                <ArrowRight className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'freelancer'))}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {isSignedIn ? 'Open Workspace' : 'Start Finding Clients'}
-              </button>
+        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 pt-12 pb-16 lg:pt-20 lg:pb-20">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
+            {/* Left Editorial Proposition */}
+            <div className="lg:col-span-6 flex flex-col justify-center">
+              <p className="text-xs font-medium tracking-wide text-blue-600 dark:text-blue-400">
+                Jaipur · Rajasthan · India &amp; Global Discovery Engine
+              </p>
+
+              <h1 className="mt-4 font-display text-[clamp(2.35rem,4.2vw,3.85rem)] font-extrabold tracking-tight leading-[1.05] text-slate-950 dark:text-white text-balance">
+                Find local clients &amp; live hiring signals before competitors pitch.
+              </h1>
+
+              <p className="mt-5 text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
+                Search local businesses with Google Maps, Places &amp; Photos, scan verified freelance job postings, evaluate opportunities with Gemini, and organize every deal inside one pipeline.
+              </p>
+
+              <div className="mt-8 flex flex-wrap items-center gap-4">
+                <button
+                  onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'freelancer'))}
+                  className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#080B14]"
+                >
+                  {isSignedIn ? 'Open Workspace' : 'Start Finding Clients'}
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => onNavigate('opportunities')}
+                  className="inline-flex items-center gap-1.5 px-4 py-3 rounded-lg border border-slate-300/90 dark:border-white/[0.14] bg-white/80 dark:bg-white/[0.03] hover:bg-white dark:hover:bg-white/[0.07] text-slate-900 dark:text-slate-100 text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Explore Live Previews
+                  <ArrowUpRight className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                </button>
+              </div>
+
+              <div className="mt-9 pt-6 border-t border-slate-200/80 dark:border-white/[0.08] flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>Google Maps, Places &amp; Photos</span>
+                <span aria-hidden="true">·</span>
+                <span>Google &amp; LinkedIn Jobs Hub</span>
+                <span aria-hidden="true">·</span>
+                <span>Verified Student Scholarships</span>
+              </div>
             </div>
 
-            <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Google Maps &amp; Places Lead Discovery</span>
-              <span aria-hidden="true">·</span>
-              <span>Google &amp; LinkedIn Jobs Hub</span>
-              <span aria-hidden="true">·</span>
-              <span>Verified Student Scholarships</span>
+            {/* Right Product-As-Hero Interactive Discovery Workbench */}
+            <div className="lg:col-span-6 flex">
+              <div className="w-full rounded-2xl border border-slate-200/90 dark:border-white/[0.1] bg-white dark:bg-[#0E1424] flex flex-col justify-between overflow-hidden">
+                {/* Workbench Mode Tabs */}
+                <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200/80 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-white/[0.02]">
+                  <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-200/60 dark:bg-white/[0.05]">
+                    {[
+                      { id: 'maps' as const, label: 'Maps & Photos' },
+                      { id: 'hiring' as const, label: 'Hiring Radar' },
+                      { id: 'pitch' as const, label: 'AI Pitch Draft' },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setHeroTab(tab.id)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                          heroTab === tab.id
+                            ? 'bg-white dark:bg-[#182138] text-slate-950 dark:text-white'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    Interactive Preview
+                  </span>
+                </div>
+
+                {/* Workbench Content */}
+                <div className="p-5 sm:p-6 flex-1 flex flex-col justify-between">
+                  {heroTab === 'maps' && (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          Jaipur Local Discovery · Sample Lead Feed
+                        </p>
+                        <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-white/[0.05]">
+                          {(['All Jaipur', 'Malviya Nagar', 'C-Scheme'] as const).map((loc) => (
+                            <button
+                              key={loc}
+                              type="button"
+                              onClick={() => setHeroLocality(loc)}
+                              className={`px-2 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                heroLocality === loc
+                                  ? 'bg-white dark:bg-[#182138] text-blue-600 dark:text-blue-400'
+                                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                            >
+                              {loc}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-slate-200/80 dark:divide-white/[0.08]">
+                        {sampleLeads.map((lead) => (
+                          <div key={lead.id} className="py-3.5 first:pt-1 last:pb-1 flex items-start justify-between gap-4">
+                            <div className="min-w-0">
+                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                                {lead.category} · {lead.location}
+                              </p>
+                              <p className="mt-0.5 text-sm font-semibold text-slate-950 dark:text-white truncate">
+                                {lead.businessName}
+                              </p>
+                              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 line-clamp-1">
+                                {lead.aiExplanation}
+                              </p>
+                            </div>
+                            <div className="text-right shrink-0 font-mono tabular-nums">
+                              <span className="block text-[11px] text-slate-400">Fit Score</span>
+                              <span className="text-sm font-bold text-blue-600 dark:text-blue-400">
+                                {lead.opportunityScore}/100
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="pt-3 border-t border-slate-200/80 dark:border-white/[0.08] flex items-center justify-between gap-4 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Includes Google Maps Photos galleries &amp; Places verification
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('businesses')}
+                          className="font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Open Business Preview →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {heroTab === 'hiring' && (
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          Gemini-Classified Explicit Hiring Posts
+                        </p>
+                        <span className="text-xs font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                          Verified Intent
+                        </span>
+                      </div>
+
+                      <div className="divide-y divide-slate-200/80 dark:divide-white/[0.08]">
+                        {sampleHiring.map((op) => (
+                          <div key={op.id} className="py-3.5 first:pt-1 last:pb-1 flex items-start justify-between gap-4">
+                            <div className="min-w-0">
+                              <p className="text-xs text-blue-600 dark:text-blue-400 font-medium">
+                                {op.aiClassification} · {op.location || 'Remote / India'}
+                              </p>
+                              <p className="mt-0.5 text-sm font-semibold text-slate-950 dark:text-white truncate">
+                                {op.title}
+                              </p>
+                              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 line-clamp-1">
+                                {op.companyName || op.sourceName} {op.budget ? `· Budget: ${op.budget}` : ''}
+                              </p>
+                            </div>
+                            <span className="font-mono tabular-nums text-xs font-semibold text-slate-700 dark:text-slate-200 shrink-0">
+                              {op.confidenceScore}%
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="pt-3 border-t border-slate-200/80 dark:border-white/[0.08] flex items-center justify-between gap-4 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Separates freelance briefs from full-time jobs
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('opportunities')}
+                          className="font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          View Hiring Board →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {heroTab === 'pitch' && (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          Channel-Ready Draft · Manual Review Before Send
+                        </p>
+                        <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-white/[0.05]">
+                          {(['Email', 'Instagram DM', 'WhatsApp'] as const).map((ch) => (
+                            <button
+                              key={ch}
+                              type="button"
+                              onClick={() => setPitchChannel(ch)}
+                              className={`px-2 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                pitchChannel === ch
+                                  ? 'bg-white dark:bg-[#182138] text-blue-600 dark:text-blue-400'
+                                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                            >
+                              {ch}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="py-3 border-y border-slate-200/80 dark:border-white/[0.08] space-y-2.5">
+                        <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                          Subject: {pitchDraftByChannel[pitchChannel].subject}
+                        </p>
+                        <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                          {pitchDraftByChannel[pitchChannel].body}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-4 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Grounded in verified rating &amp; web presence facts
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'freelancer'))}
+                          className="font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Generate Own Pitch →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="lg:col-span-6 flex">
-            <div className="relative w-full rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#111A2E] min-h-[340px]">
+          {/* Full-Width Architectural Studio Showcase & KPI Row */}
+          <div className="mt-12 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            <div className="lg:col-span-7 relative rounded-2xl overflow-hidden border border-slate-200/90 dark:border-white/[0.08] bg-slate-900 min-h-[240px]">
               {!imgErrorHero ? (
                 <img
-                  src="/src/assets/images/hero_clienthunt_studio_1795720231459.jpg"
-                  alt="ClientHunt AI strategy and client discovery studio workspace"
+                  src="/src/assets/images/hero_editorial_workspace_1796057885424.jpg"
+                  alt="Contemporary sunlit Jaipur strategy desk displaying client discovery metrics"
                   referrerPolicy="no-referrer"
                   onError={() => setImgErrorHero(true)}
-                  className="w-full h-full object-cover lg:min-h-[420px]"
+                  className="w-full h-full object-cover max-h-[300px]"
                 />
               ) : (
-                <div className="w-full h-full min-h-[380px] flex flex-col justify-between p-8 bg-gradient-to-br from-[#0B1221] via-[#132242] to-[#1E3A8A] text-white">
-                  <span className="text-xs font-mono text-blue-300">ClientHunt AI Workspace</span>
-                  <div>
-                    <p className="text-xl font-bold">Unified Lead Discovery & Marketplace</p>
-                    <p className="text-sm text-slate-300 mt-1">Jaipur, Rajasthan & Worldwide</p>
-                  </div>
+                <div className="w-full h-full min-h-[240px] flex flex-col justify-between p-8 bg-gradient-to-br from-[#080B14] via-[#0F1A36] to-[#1E3A8A] text-white">
+                  <span className="text-xs font-mono text-blue-300">ClientHunt AI</span>
+                  <p className="font-display text-xl font-bold">Unified Lead &amp; Opportunity Desk</p>
                 </div>
               )}
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B1221]/90 via-[#0B1221]/60 to-transparent p-6 text-white">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <p className="text-xs text-blue-300 font-medium">Sample Jaipur Lead Preview</p>
-                    <p className="text-sm font-semibold mt-0.5">
-                      Vidyapeeth Apex Coaching · Malviya Nagar, Jaipur
-                    </p>
-                  </div>
-                  <div className="text-right font-mono tabular-nums">
-                    <span className="text-xs text-slate-300 block">Opportunity Score</span>
-                    <span className="text-lg font-bold text-white">91 / 100</span>
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-6 text-white">
+                <p className="text-xs font-medium text-blue-300">
+                  Built for Independent Specialists, Agencies &amp; Scholars
+                </p>
+                <p className="mt-1 text-sm sm:text-base font-semibold">
+                  Replace fragmented spreadsheets with verified discovery data, real place photos, and clear next actions.
+                </p>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 grid grid-cols-2 border border-slate-200/90 dark:border-white/[0.08] rounded-2xl bg-white dark:bg-[#0E1424] overflow-hidden divide-x divide-y divide-slate-200/80 dark:divide-white/[0.08]">
+              {[
+                { value: '6+', label: 'Live Search & Maps APIs', sub: 'Maps, Places, Photos, Jobs & OSM' },
+                { value: '500', label: 'Max Leads Per Run', sub: 'Paginated multi-query retrieval' },
+                { value: '9 Stages', label: 'CRM Deal Pipeline', sub: 'From discovery to won retainer' },
+                { value: '3 Roles', label: 'Tailored Workspaces', sub: 'Freelancer, Student & Business' },
+              ].map((stat) => (
+                <div key={stat.label} className="p-5 sm:p-6 flex flex-col justify-between">
+                  <span className="font-display font-mono tabular-nums text-2xl sm:text-3xl font-bold text-slate-950 dark:text-white">
+                    {stat.value}
+                  </span>
+                  <div className="mt-4">
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">{stat.label}</p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{stat.sub}</p>
                   </div>
                 </div>
-              </div>
+              ))}
             </div>
           </div>
         </div>
       </section>
 
-      {/* How It Works */}
-      <section className="border-t border-slate-200 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#0E172A] py-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6">
+      {/* 2. Core Capabilities — Asymmetric Editorial Bento Grid */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 py-20 lg:py-24">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
           <div className="max-w-2xl">
-            <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#0B1221] dark:text-white text-balance">
-              Find Clients. Discover Opportunities. Grow Your Freelance Business.
-            </h2>
-            <p className="mt-3 text-slate-600 dark:text-slate-300 text-base">
-              Replace hours of manual tab-switching across Google Maps, job boards, and spreadsheets with one structured pipeline.
+            <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
+              Platform Architecture
             </p>
+            <h2 className="mt-2 font-display text-2xl sm:text-4xl font-bold tracking-tight text-slate-950 dark:text-white text-balance">
+              Every discovery workflow connected from search to proposal.
+            </h2>
           </div>
-
-          <div className="mt-12 grid grid-cols-1 md:grid-cols-3 gap-8">
-            <div className="border-t border-slate-300 dark:border-slate-700 pt-6">
-              <p className="font-mono text-sm font-semibold text-blue-600 dark:text-blue-400">01. Discover</p>
-              <h3 className="mt-2 text-lg font-semibold text-[#0B1221] dark:text-white">
-                Search Local Businesses & Live Hiring Posts
-              </h3>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Query Scrapingdog Google Maps, Google Search, Google Jobs, and OpenStreetMap by city, neighborhood, category, and service need.
-              </p>
-            </div>
-            <div className="border-t border-slate-300 dark:border-slate-700 pt-6">
-              <p className="font-mono text-sm font-semibold text-violet-600 dark:text-violet-400">02. Analyze & Classify</p>
-              <h3 className="mt-2 text-lg font-semibold text-[#0B1221] dark:text-white">
-                Separate Real Hiring From Potential Fit
-              </h3>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Gemini audits verified public facts to produce an explainable 0–100 Opportunity Score and separates freelance contracts from full-time jobs.
-              </p>
-            </div>
-            <div className="border-t border-slate-300 dark:border-slate-700 pt-6">
-              <p className="font-mono text-sm font-semibold text-blue-600 dark:text-blue-400">03. Pitch & Win</p>
-              <h3 className="mt-2 text-lg font-semibold text-[#0B1221] dark:text-white">
-                Draft Tailored Pitches & Track Every Deal
-              </h3>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Generate channel-ready drafts for Email, Instagram, LinkedIn, or WhatsApp, save leads into a 9-stage CRM, or apply directly to posted business projects.
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Core Capabilities Asymmetric Bento */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 py-20">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] overflow-hidden flex flex-col justify-between">
-            <div className="p-7 sm:p-8">
-              <p className="text-xs font-medium text-blue-600 dark:text-blue-400">Business Lead Discovery</p>
-              <h3 className="mt-2 text-2xl font-bold text-[#0B1221] dark:text-white">
-                Spot Digital Gaps Across Jaipur & Global Local Markets
-              </h3>
-              <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-                Filter restaurants, coaching institutes, real estate agencies, salons, and boutiques by website presence, public contact availability, and verified map coordinates—without fabricated contacts.
-              </p>
-            </div>
-            <div className="h-56 sm:h-64 w-full bg-slate-100 dark:bg-slate-900 overflow-hidden">
-              {!imgErrorJaipur ? (
-                <img
-                  src="/src/assets/images/jaipur_business_district_1795720231487.jpg"
-                  alt="Modern Jaipur cafe and boutique storefront"
-                  referrerPolicy="no-referrer"
-                  onError={() => setImgErrorJaipur(true)}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-sm text-slate-500">
-                  Jaipur & Rajasthan Business Discovery
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="lg:col-span-5 flex flex-col gap-6">
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-7">
-              <p className="text-xs font-medium text-violet-600 dark:text-violet-400">AI Opportunity Detection</p>
-              <h3 className="mt-2 text-xl font-bold text-[#0B1221] dark:text-white">
-                Verified Hiring Intent Only
-              </h3>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Automatically classifies public posts into Freelance Project, Contract Work, Full-Time Job, Internship, or Irrelevant Content with confidence scoring and direct source links.
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-7">
-              <p className="text-xs font-medium text-blue-600 dark:text-blue-400">AI Pitch Generator</p>
-              <h3 className="mt-2 text-xl font-bold text-[#0B1221] dark:text-white">
-                Evidence-Backed Outreach Drafts
-              </h3>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Craft personalized Email, Instagram DM, LinkedIn, or WhatsApp messages grounded in real business observations, editable before you send.
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#0B1221] text-white p-7">
-              <p className="text-xs font-medium text-blue-300">ClientHunt Freelance Marketplace</p>
-              <h3 className="mt-2 text-xl font-bold">
-                Direct Business-to-Freelancer Hiring
-              </h3>
-              <p className="mt-2 text-sm text-slate-300 leading-relaxed">
-                Businesses post project briefs with real budgets and deadlines. Freelancers submit proposals, share portfolios, and collaborate in private threads.
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Benefits Grid: Freelancers, Students & Businesses */}
-      <section className="border-t border-slate-200 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#0E172A] py-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 grid grid-cols-1 lg:grid-cols-3 gap-8">
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-7 flex flex-col justify-between">
-            <div>
-              <div className="flex items-center gap-4">
-                <img
-                  src="/src/assets/images/avatar_freelancer_pro_1795720231545.jpg"
-                  alt="Freelance creative technologist"
-                  referrerPolicy="no-referrer"
-                  className="w-12 h-12 rounded-full object-cover border border-slate-200 dark:border-slate-700"
-                />
-                <div>
-                  <p className="text-xs font-medium text-blue-600 dark:text-blue-400">For Freelancers &amp; Job Seekers</p>
-                  <h3 className="text-lg font-bold text-[#0B1221] dark:text-white">Turn Discovery Into Deals &amp; Offers</h3>
-                </div>
-              </div>
-              <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" /> Local business Maps discovery + Places enrichment</li>
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" /> Unified Google Jobs &amp; LinkedIn Jobs search</li>
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" /> 9-stage CRM, pitch drafts &amp; cover letter generator</li>
-              </ul>
-            </div>
-            <button
-              onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'freelancer'))}
-              className="mt-7 w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors cursor-pointer"
-            >
-              Join as Freelancer
-            </button>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-7 flex flex-col justify-between">
-            <div>
-              <div>
-                <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">For Students &amp; Scholars</p>
-                <h3 className="text-lg font-bold text-[#0B1221] dark:text-white mt-0.5">Verified Scholarship Discovery &amp; AI Eligibility</h3>
-              </div>
-              <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" /> Official government, private, university &amp; global grants</li>
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" /> Live source verification &amp; 4-state AI Eligibility Checker</li>
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" /> 10-stage Application Tracker, Comparison &amp; Deadline Calendar</li>
-              </ul>
-            </div>
-            <div className="mt-7 flex gap-2">
-              <button
-                onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'student'))}
-                className="flex-1 py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition-colors cursor-pointer"
-              >
-                Join as Student
-              </button>
-              <button
-                onClick={() => onNavigate('scholarships')}
-                className="py-2.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                Preview
-              </button>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-7 flex flex-col justify-between">
-            <div>
-              <div className="flex items-center gap-4">
-                <img
-                  src="/src/assets/images/avatar_business_founder_1795720232227.jpg"
-                  alt="Business founder"
-                  referrerPolicy="no-referrer"
-                  className="w-12 h-12 rounded-full object-cover border border-slate-200 dark:border-slate-700"
-                />
-                <div>
-                  <p className="text-xs font-medium text-violet-600 dark:text-violet-400">For Businesses &amp; Founders</p>
-                  <h3 className="text-lg font-bold text-[#0B1221] dark:text-white">Hire Vetted Regional &amp; Remote Talent</h3>
-                </div>
-              </div>
-              <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" /> Publish structured project briefs with INR or USD budgets</li>
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" /> Compare proposals, delivery timelines &amp; portfolios</li>
-                <li className="flex items-start gap-2"><Check className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" /> Private participant-locked project messaging</li>
-              </ul>
-            </div>
-            <button
-              onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'business'))}
-              className="mt-7 w-full py-2.5 px-4 rounded-lg bg-[#0B1221] dark:bg-violet-600 hover:bg-slate-800 dark:hover:bg-violet-700 text-white text-sm font-semibold transition-colors cursor-pointer"
-            >
-              Post a Freelance Project
-            </button>
-          </div>
-        </div>
-      </section>
-
-      {/* Pricing Section */}
-      <section id="pricing" className="max-w-7xl mx-auto px-4 sm:px-6 py-20">
-        <div className="max-w-2xl">
-          <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#0B1221] dark:text-white">
-            Transparent Plans Built for Real API Budgets
-          </h2>
-          <p className="mt-3 text-sm sm:text-base text-slate-600 dark:text-slate-300">
-            Usage limits protect your team from runaway scraping credits while keeping discovery fast.
+          <p className="text-sm text-slate-600 dark:text-slate-300 max-w-sm leading-relaxed">
+            Built to keep verified provider evidence cleanly separated from Gemini advisory analysis—so every outreach message stays credible.
           </p>
         </div>
 
-        <div className="mt-10 grid grid-cols-1 md:grid-cols-3 gap-6">
-          {[
-            {
-              name: 'Starter',
-              audience: 'For solo freelancers exploring Jaipur & local leads',
-              price: '₹0',
-              cadence: '/ month',
-              limits: [
-                'Demo Mode + OpenStreetMap discovery',
-                'Up to 25 saved CRM leads',
-                'Unlimited ClientHunt project applications',
-                'Standard AI pitch drafts',
-              ],
-              highlight: false,
-              cta: 'Start Free',
-            },
-            {
-              name: 'Pro Freelancer',
-              audience: 'For active independent specialists',
-              price: '₹799',
-              cadence: '/ month',
-              limits: [
-                'Scrapingdog live Maps, Search & Jobs queries',
-                'Up to 250 Gemini business analyses / month',
-                'Unlimited CRM pipeline & activity history',
-                'Multi-channel pitch regeneration & saved drafts',
-              ],
-              highlight: true,
-              cta: 'Choose Pro Freelancer',
-            },
-            {
-              name: 'Business & Agency',
-              audience: 'For hiring companies and multi-seat studios',
-              price: '₹2,499',
-              cadence: '/ month',
-              limits: [
-                'Unlimited marketplace project listings',
-                'Applicant shortlisting & portfolio review',
-                'Optional Hunter.io & Foursquare enrichment',
-                'Dedicated quota controls & priority support',
-              ],
-              highlight: false,
-              cta: 'Register Business Account',
-            },
-          ].map((plan) => (
-            <div
-              key={plan.name}
-              className={`rounded-2xl border p-7 flex flex-col justify-between ${
-                plan.highlight
-                  ? 'border-blue-600 dark:border-blue-500 bg-white dark:bg-[#111A2E]'
-                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E]'
-              }`}
-            >
-              <div>
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{plan.audience}</p>
-                <h3 className="mt-1 text-xl font-bold text-[#0B1221] dark:text-white">{plan.name}</h3>
-                <div className="mt-4 flex items-baseline gap-1 font-mono tabular-nums">
-                  <span className="text-3xl font-bold text-[#0B1221] dark:text-white">{plan.price}</span>
-                  <span className="text-sm text-slate-500 dark:text-slate-400">{plan.cadence}</span>
-                </div>
-                <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
-                  {plan.limits.map((lim) => (
-                    <li key={lim} className="flex items-start gap-2">
-                      <Check className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
-                      <span>{lim}</span>
-                    </li>
-                  ))}
-                </ul>
+        <div className="mt-12 grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Bento 01 (7 cols) — Local Maps + Photos Intelligence */}
+          <div className="lg:col-span-7 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424] overflow-hidden flex flex-col justify-between">
+            <div className="p-7 sm:p-8 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="font-mono text-xs font-semibold text-blue-600 dark:text-blue-400">
+                  01. Business Lead &amp; Photo Intelligence
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('businesses')}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                >
+                  Explore Leads <ArrowRight className="w-3.5 h-3.5" />
+                </button>
               </div>
+
+              <h3 className="font-display text-2xl font-bold text-slate-950 dark:text-white text-balance">
+                Discover local businesses with real Google Maps Photos &amp; verified contact facts.
+              </h3>
+
+              {/* Interactive Category Explorer inside Bento */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {(['Hotels & Resorts', 'Cafes & Dining', 'Retail & Malls', 'Coaching & EdTech'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setBentoCategory(cat)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      bentoCategory === cat
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/[0.1]'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
+              <div className="pt-2 space-y-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                <p>{categoryInsights[bentoCategory].scope}</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{categoryInsights[bentoCategory].signal}</p>
+              </div>
+            </div>
+
+            <div className="relative h-60 sm:h-72 w-full bg-slate-100 dark:bg-slate-900 overflow-hidden border-t border-slate-200/80 dark:border-white/[0.08]">
+              {!imgErrorHospitality ? (
+                <img
+                  src="/src/assets/images/showcase_local_hospitality_1796057885303.jpg"
+                  alt="Boutique Rajasthan cafe and hospitality courtyard discovered via local maps"
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  onError={() => setImgErrorHospitality(true)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-500">
+                  <Camera className="w-6 h-6" />
+                  <span className="text-xs">Google Maps Places &amp; Photos Gallery</span>
+                </div>
+              )}
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-6 py-4 text-white flex items-center justify-between gap-4 text-xs">
+                <span>Supports Hotels, Restaurants, Cafes, Salons, Gyms, Clinics &amp; Malls</span>
+                <span className="font-mono tabular-nums shrink-0">On-Demand Photo Pagination</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Bento 02 & 03 Stacked (5 cols) */}
+          <div className="lg:col-span-5 flex flex-col gap-6">
+            <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-slate-950 dark:bg-[#11182C] text-white p-7 sm:p-8 flex-1 flex flex-col justify-between">
+              <div>
+                <p className="font-mono text-xs font-semibold text-blue-400">
+                  02. Explicit Hiring Radar
+                </p>
+                <h3 className="mt-3 font-display text-xl sm:text-2xl font-bold text-balance">
+                  Verified freelance intent across Google Jobs &amp; LinkedIn.
+                </h3>
+                <p className="mt-3 text-sm text-slate-300 leading-relaxed">
+                  Scans multi-page search and job boards, filtering out noise and classifying each post into Freelance Project, Contract Work, Full-Time Job, or Internship with source URLs intact.
+                </p>
+              </div>
+              <div className="mt-6 pt-5 border-t border-white/10 flex items-center justify-between text-xs">
+                <span className="text-slate-400">Paginated token &amp; page fetching</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('opportunities')}
+                  className="font-semibold text-blue-400 hover:text-blue-300 cursor-pointer"
+                >
+                  Open Hiring Radar →
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424] p-7 sm:p-8 flex-1 flex flex-col justify-between">
+              <div>
+                <p className="font-mono text-xs font-semibold text-blue-600 dark:text-blue-400">
+                  03. Evidence-Backed Pitch Studio
+                </p>
+                <h3 className="mt-3 font-display text-xl sm:text-2xl font-bold text-slate-950 dark:text-white text-balance">
+                  Personalized Email, Instagram &amp; WhatsApp drafts—zero auto-spam.
+                </h3>
+                <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Gemini summarizes missing websites, public reviews, and category gaps into editable outreach messages and proposal cover letters ready for manual review.
+                </p>
+              </div>
+              <div className="mt-6 pt-5 border-t border-slate-200/80 dark:border-white/[0.08] flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span>Editable multi-channel drafts</span>
+                <button
+                  type="button"
+                  onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'freelancer'))}
+                  className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Try Pitch Studio →
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Bento 04 Full-Width Split (12 cols) — Marketplace & Student Scholarships */}
+          <div className="lg:col-span-12 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424] p-7 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <div className="lg:col-span-7 space-y-3">
+              <p className="font-mono text-xs font-semibold text-blue-600 dark:text-blue-400">
+                04. Direct Marketplace &amp; Verified Scholarships
+              </p>
+              <h3 className="font-display text-2xl font-bold text-slate-950 dark:text-white text-balance">
+                Two dedicated hubs for direct project hiring and student funding.
+              </h3>
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+                Businesses post real project briefs with transparent INR/USD budgets and shortlist proposals privately, while students verify government, university, and international scholarships against official portals.
+              </p>
+            </div>
+            <div className="lg:col-span-5 flex flex-wrap lg:justify-end gap-3">
               <button
-                onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register'))}
-                className={`mt-8 w-full py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
-                  plan.highlight
-                    ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                    : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white'
-                }`}
+                type="button"
+                onClick={() => onNavigate('projects')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-white/[0.14] text-sm font-semibold text-slate-900 dark:text-white hover:bg-slate-50 dark:hover:bg-white/[0.05] whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {plan.cta}
+                Browse Projects <ArrowRight className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('scholarships')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-950 dark:bg-white text-white dark:text-slate-950 text-sm font-semibold hover:bg-slate-800 dark:hover:bg-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Scholarship Hub <ArrowRight className="w-4 h-4" />
               </button>
             </div>
-          ))}
+          </div>
         </div>
       </section>
 
-      {/* FAQ Section */}
-      <section className="border-t border-slate-200 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#0E172A] py-20">
-        <div className="max-w-3xl mx-auto px-4 sm:px-6">
-          <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#0B1221] dark:text-white">
-            Frequently Asked Questions
-          </h2>
-          <div className="mt-8 divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
-            {faqs.map((item, idx) => (
-              <div key={item.q} className="py-5">
-                <button
-                  onClick={() => setOpenFaq(openFaq === idx ? null : idx)}
-                  className="w-full flex items-center justify-between gap-4 text-left font-semibold text-sm sm:text-base text-[#0B1221] dark:text-white cursor-pointer"
-                >
-                  <span>{item.q}</span>
-                  {openFaq === idx ? (
-                    <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
-                  )}
-                </button>
-                {openFaq === idx && (
-                  <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {item.a}
-                  </p>
-                )}
+      {/* 3. Role Workspaces & Transparent Plans */}
+      <section className="border-t border-slate-200/80 dark:border-white/[0.08] bg-slate-100/50 dark:bg-[#0B101D] py-20 lg:py-24">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6">
+          <div className="max-w-2xl">
+            <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
+              Built for Three Distinct Workflows
+            </p>
+            <h2 className="mt-2 font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white text-balance">
+              Select your workspace track.
+            </h2>
+          </div>
+
+          <div className="mt-10 grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Track 1: Freelancers */}
+            <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424] p-7 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center gap-4">
+                  <img
+                    src="/src/assets/images/avatar_freelancer_pro_1795720231545.jpg"
+                    alt="Freelance creative technologist"
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-full object-cover border border-slate-200 dark:border-white/[0.12]"
+                  />
+                  <div>
+                    <p className="text-xs font-medium text-blue-600 dark:text-blue-400">Freelancers &amp; Agencies</p>
+                    <h3 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+                      Turn Discovery Into Deals
+                    </h3>
+                  </div>
+                </div>
+                <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" /> Local Maps search + Places &amp; Photos galleries</li>
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" /> Unified Google Jobs &amp; LinkedIn Jobs hub</li>
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" /> 9-stage CRM pipeline &amp; tailored outreach drafts</li>
+                </ul>
               </div>
-            ))}
+              <button
+                onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'freelancer'))}
+                className="mt-7 w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                Join as Freelancer
+              </button>
+            </div>
+
+            {/* Track 2: Students */}
+            <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424] p-7 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center gap-4">
+                  <div className="w-12 h-12 rounded-full border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 flex items-center justify-center font-display font-bold text-sm text-emerald-700 dark:text-emerald-300 shrink-0">
+                    SCH
+                  </div>
+                  <div>
+                    <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Students &amp; Scholars</p>
+                    <h3 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+                      Verified Grants &amp; Eligibility
+                    </h3>
+                  </div>
+                </div>
+                <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" /> Official government, private &amp; global grants</li>
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" /> Live source verification &amp; AI Eligibility Checker</li>
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" /> 10-stage Application Tracker &amp; Deadline Calendar</li>
+                </ul>
+              </div>
+              <div className="mt-7 flex gap-2">
+                <button
+                  onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'student'))}
+                  className="flex-1 py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  Join as Student
+                </button>
+                <button
+                  onClick={() => onNavigate('scholarships')}
+                  className="py-2.5 px-3.5 rounded-lg border border-slate-200 dark:border-white/[0.12] text-xs font-semibold hover:bg-slate-50 dark:hover:bg-white/[0.05] cursor-pointer"
+                >
+                  Preview
+                </button>
+              </div>
+            </div>
+
+            {/* Track 3: Businesses */}
+            <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424] p-7 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center gap-4">
+                  <img
+                    src="/src/assets/images/avatar_business_founder_1795720232227.jpg"
+                    alt="Business founder"
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-full object-cover border border-slate-200 dark:border-white/[0.12]"
+                  />
+                  <div>
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-300">Businesses &amp; Founders</p>
+                    <h3 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+                      Hire Regional &amp; Remote Talent
+                    </h3>
+                  </div>
+                </div>
+                <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0 mt-0.5" /> Publish structured project briefs (INR / USD)</li>
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0 mt-0.5" /> Compare proposals, timelines &amp; portfolios</li>
+                  <li className="flex items-start gap-2"><Check className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0 mt-0.5" /> Private participant-locked project messaging</li>
+                </ul>
+              </div>
+              <button
+                onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register', 'business'))}
+                className="mt-7 w-full py-2.5 px-4 rounded-lg bg-slate-950 dark:bg-white text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-slate-200 text-sm font-semibold transition-colors cursor-pointer"
+              >
+                Post a Freelance Project
+              </button>
+            </div>
+          </div>
+
+          {/* Transparent Pricing Matrix */}
+          <div id="pricing" className="mt-20 pt-16 border-t border-slate-200/80 dark:border-white/[0.08]">
+            <div className="max-w-2xl">
+              <p className="text-xs font-medium text-blue-600 dark:text-blue-400">Pricing &amp; Quotas</p>
+              <h2 className="mt-2 font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white text-balance">
+                Transparent Plans Built for Real API Budgets
+              </h2>
+              <p className="mt-3 text-sm sm:text-base text-slate-600 dark:text-slate-300">
+                Built-in usage limits and response caching protect your team from runaway API credits.
+              </p>
+            </div>
+
+            <div className="mt-10 grid grid-cols-1 md:grid-cols-3 gap-6">
+              {[
+                {
+                  name: 'Starter',
+                  audience: 'For solo freelancers exploring local leads',
+                  price: '₹0',
+                  cadence: '/ month',
+                  limits: [
+                    'Demo Mode + OpenStreetMap discovery',
+                    'Up to 25 saved CRM leads',
+                    'Unlimited ClientHunt project applications',
+                    'Standard AI pitch drafts',
+                  ],
+                  highlight: false,
+                  cta: 'Start Free',
+                },
+                {
+                  name: 'Pro Freelancer',
+                  audience: 'For active independent specialists',
+                  price: '₹799',
+                  cadence: '/ month',
+                  limits: [
+                    'Live Maps, Places, Photos, Search & Jobs queries',
+                    'Up to 250 Gemini business analyses / month',
+                    'Unlimited CRM pipeline & activity history',
+                    'Multi-channel pitch regeneration & saved drafts',
+                  ],
+                  highlight: true,
+                  cta: 'Choose Pro Freelancer',
+                },
+                {
+                  name: 'Business & Agency',
+                  audience: 'For hiring companies and multi-seat studios',
+                  price: '₹2,499',
+                  cadence: '/ month',
+                  limits: [
+                    'Unlimited marketplace project listings',
+                    'Applicant shortlisting & portfolio review',
+                    'Optional Hunter.io & Foursquare enrichment',
+                    'Dedicated quota controls & priority support',
+                  ],
+                  highlight: false,
+                  cta: 'Register Business Account',
+                },
+              ].map((plan) => (
+                <div
+                  key={plan.name}
+                  className={`rounded-2xl border p-7 flex flex-col justify-between ${
+                    plan.highlight
+                      ? 'border-blue-600 dark:border-blue-500 bg-white dark:bg-[#0E1424]'
+                      : 'border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#0E1424]'
+                  }`}
+                >
+                  <div>
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{plan.audience}</p>
+                    <h3 className="mt-1 font-display text-xl font-bold text-slate-950 dark:text-white">{plan.name}</h3>
+                    <div className="mt-4 flex items-baseline gap-1 font-mono tabular-nums">
+                      <span className="text-3xl font-bold text-slate-950 dark:text-white">{plan.price}</span>
+                      <span className="text-sm text-slate-500 dark:text-slate-400">{plan.cadence}</span>
+                    </div>
+                    <ul className="mt-6 space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
+                      {plan.limits.map((lim) => (
+                        <li key={lim} className="flex items-start gap-2">
+                          <Check className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                          <span>{lim}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <button
+                    onClick={() => (isSignedIn ? onEnterDashboard() : onOpenAuth('register'))}
+                    className={`mt-8 w-full py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+                      plan.highlight
+                        ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                        : 'bg-slate-100 dark:bg-white/[0.06] hover:bg-slate-200 dark:hover:bg-white/[0.12] text-slate-900 dark:text-white'
+                    }`}
+                  >
+                    {plan.cta}
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </section>
 
       {/* Quiet Footer */}
-      <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1221] py-12">
+      <footer className="border-t border-slate-200/80 dark:border-white/[0.08] bg-[#FAFAFC] dark:bg-[#080B14] py-12">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
           <div>
-            <p className="text-base font-bold text-[#0B1221] dark:text-white">ClientHunt AI</p>
+            <p className="font-display text-base font-bold text-slate-950 dark:text-white">ClientHunt AI</p>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Built for Jaipur, Rajasthan, India & Global Freelancers · support@clienthunt.ai
+              Built for Jaipur, Rajasthan, India &amp; Global Freelancers · support@clienthunt.ai
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-6 text-xs text-slate-600 dark:text-slate-400">
-            <button onClick={() => onNavigate('opportunities')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button onClick={() => onNavigate('opportunities')} className="hover:text-slate-950 dark:hover:text-white cursor-pointer">
               Jobs &amp; Hiring
             </button>
-            <button onClick={() => onNavigate('businesses')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button onClick={() => onNavigate('businesses')} className="hover:text-slate-950 dark:hover:text-white cursor-pointer">
               Find Businesses
             </button>
-            <button onClick={() => onNavigate('projects')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button onClick={() => onNavigate('projects')} className="hover:text-slate-950 dark:hover:text-white cursor-pointer">
               Browse Projects
             </button>
-            <button onClick={() => onNavigate('scholarships')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button onClick={() => onNavigate('scholarships')} className="hover:text-slate-950 dark:hover:text-white cursor-pointer">
               Scholarships
             </button>
-            <button onClick={() => onNavigate('terms')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button onClick={() => onNavigate('terms')} className="hover:text-slate-950 dark:hover:text-white cursor-pointer">
               Terms
             </button>
-            <button onClick={() => onNavigate('privacy')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button onClick={() => onNavigate('privacy')} className="hover:text-slate-950 dark:hover:text-white cursor-pointer">
               Privacy
             </button>
           </div>

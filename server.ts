@@ -20,8 +20,12 @@ import {
   parseScholarshipNaturalLanguageQuery,
 } from './server/ai.ts';
 import {
+  cleanJobProse,
   enrichPlaceWithGoogleMapsPlaces,
   fetchGoogleMapsPhotos,
+  hydrateCompanyPhotosForJobs,
+  hydrateCompanyPhotosForOpportunities,
+  resolveCompanyMapsPhotos,
   searchGoogleJobsPaginated,
   searchGoogleJobsUnified,
   searchLinkedInJobs,
@@ -30,6 +34,7 @@ import {
   searchScrapingdogJobs,
   searchScrapingdogMaps,
   searchScrapingdogMapsPaginated,
+  summarizeJobContent,
 } from './server/providers/scrapingdog.ts';
 import {
   buildFallbackScholarshipFromSignal,
@@ -55,6 +60,7 @@ import {
   getManagedRunProgress,
   normalizeBulkLimit,
   patchStoredBusinessLead,
+  patchStoredJobListing,
   queryStoredModuleResults,
   runBounded,
   sleepAbortable,
@@ -702,6 +708,69 @@ async function startServer() {
     }
   });
 
+  // On-demand & paginated Agency / Company Photos for Hiring & Job Discovery
+  app.post('/api/discovery/company-photos', requireAuth, photosLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const {
+        jobId,
+        companyName,
+        location,
+        country = 'India',
+        dataId,
+        categoryId,
+        nextPageToken,
+        forceRefresh,
+      } = req.body || {};
+
+      if (!companyName && !dataId) {
+        res.status(400).json({ error: 'Company or agency name (or dataId) is required.' });
+        return;
+      }
+
+      const result = await resolveCompanyMapsPhotos({
+        companyName: String(companyName || '').slice(0, 140),
+        location: location ? String(location).slice(0, 120) : undefined,
+        country: String(country || 'India').slice(0, 60),
+        dataId: dataId ? String(dataId).slice(0, 180) : undefined,
+        categoryId: categoryId ? String(categoryId).slice(0, 160) : undefined,
+        nextPageToken: nextPageToken ? String(nextPageToken).slice(0, 1000) : undefined,
+        forceRefresh: Boolean(forceRefresh),
+      });
+
+      if (jobId && !nextPageToken && !categoryId && (result.photos.length > 0 || result.dataId)) {
+        patchStoredJobListing(uid, String(jobId), {
+          dataId: result.dataId || undefined,
+          mainPhoto: result.mainPhoto,
+          photos: result.photos.slice(0, 16),
+          photoCount: result.totalPhotos ?? result.photos.length,
+          photoCategories: result.categories,
+          photosNextPageToken: result.nextPageToken,
+          photosLoaded: true,
+          photosError: result.error,
+          companyAddress: result.companyAddress,
+          companyRating: result.companyRating,
+          companyReviewCount: result.companyReviewCount,
+          companyMapsUrl: result.companyMapsUrl,
+        });
+      }
+
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        configured: true,
+        enabled: true,
+        cached: false,
+        dataId: '',
+        photos: [],
+        categories: [],
+        totalPhotos: null,
+        nextPageToken: null,
+        error: err instanceof Error ? err.message : 'Company photo lookup failed.',
+      });
+    }
+  });
+
   // =========================================================================
   // 2. PRESERVED HIRING OPPORTUNITY DETECTION ENGINE
   // =========================================================================
@@ -720,8 +789,8 @@ async function startServer() {
         return;
       }
       const cleanLocation = String(location).trim().slice(0, 100);
-      const sdState = `${isProviderConfigured('scrapingdog')}:${isProviderEnabled('scrapingdog')}:${isProviderConfigured('google_jobs')}`;
-      const cacheKey = `opp:${sdState}:${country}:${cleanLocation}:${cleanKeywords}:${classifyWithAi}`;
+      const sdState = `${isProviderConfigured('scrapingdog')}:${isProviderEnabled('scrapingdog')}:${isProviderConfigured('google_jobs')}:${isProviderConfigured('google_maps_photos')}`;
+      const cacheKey = `opp:v2:${sdState}:${country}:${cleanLocation}:${cleanKeywords}:${classifyWithAi}`;
       const cached = getCachedResult<any>(cacheKey);
       if (cached) {
         res.json({ ...cached, cached: true });
@@ -730,7 +799,19 @@ async function startServer() {
 
       const providerMessages: Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }> = [];
       let opportunities: HiringOpportunity[] = [];
-      const rawPostsForAi: Array<{ title: string; snippet: string; link: string; sourceName: string }> = [];
+      const rawPostsForAi: Array<{
+        title: string;
+        snippet: string;
+        cleanBody: string;
+        link: string;
+        sourceName: string;
+        companyName?: string;
+        companyLogo?: string;
+        location?: string;
+        budget?: string;
+        workMode?: string;
+        publishedAt?: string;
+      }> = [];
 
       const [jobsRes, searchRes, searchPage2Res, braveRes] = await Promise.all([
         searchScrapingdogJobs({
@@ -759,11 +840,19 @@ async function startServer() {
         error: jobsRes.error,
       });
       for (const job of jobsRes.opportunities) {
+        const cleanBody = cleanJobProse(job.originalText, 900);
         rawPostsForAi.push({
           title: job.title,
-          snippet: `${job.companyName ? `Company: ${job.companyName}. ` : ''}${job.location ? `Location: ${job.location}. ` : ''}${job.budget ? `Budget: ${job.budget}. ` : ''}${job.originalText}`,
+          snippet: `${job.companyName ? `Company: ${job.companyName}. ` : ''}${job.location ? `Location: ${job.location}. ` : ''}${job.budget ? `Budget: ${job.budget}. ` : ''}${cleanBody.slice(0, 600)}`,
+          cleanBody,
           link: job.sourceUrl,
           sourceName: job.sourceName,
+          companyName: job.companyName,
+          companyLogo: job.companyLogo,
+          location: job.location,
+          budget: job.budget,
+          workMode: job.workMode,
+          publishedAt: job.publishedAt,
         });
       }
 
@@ -775,9 +864,11 @@ async function startServer() {
       });
       for (const r of [...searchRes.results, ...searchPage2Res.results]) {
         if (r.title && r.link) {
+          const cleanBody = cleanJobProse(r.snippet || r.title, 700);
           rawPostsForAi.push({
             title: r.title,
-            snippet: r.snippet || r.title,
+            snippet: cleanBody,
+            cleanBody,
             link: r.link,
             sourceName: r.displayed_link || 'Google Search',
           });
@@ -792,9 +883,11 @@ async function startServer() {
           error: braveRes.error,
         });
         for (const r of braveRes.results) {
+          const cleanBody = cleanJobProse(r.description || r.title, 700);
           rawPostsForAi.push({
             title: r.title,
-            snippet: r.description || r.title,
+            snippet: cleanBody,
+            cleanBody,
             link: r.url,
             sourceName: 'Brave Search',
           });
@@ -808,17 +901,21 @@ async function startServer() {
           const classified = await classifyHiringPosts(toClassify);
           const classifiedOpps: HiringOpportunity[] = toClassify.map((raw, i) => {
             const c = classified[i];
+            const cleanBody = raw.cleanBody || cleanJobProse(raw.snippet, 900);
             return {
               id: sanitizeLeadId('opp', `${raw.title}_${i}`, i),
               title: c?.title || raw.title,
-              originalText: raw.snippet,
-              companyName: c?.companyName || undefined,
+              summary: summarizeJobContent(cleanBody, 200),
+              originalText: cleanBody,
+              companyName: c?.companyName || raw.companyName || undefined,
+              companyLogo: raw.companyLogo,
               requiredService: c?.requiredService || cleanKeywords,
               skillsRequired: Array.isArray(c?.skillsRequired) ? c.skillsRequired.slice(0, 10) : [],
-              budget: c?.budget || undefined,
-              location: c?.location || undefined,
-              workMode: c?.workMode || undefined,
+              budget: c?.budget || raw.budget || undefined,
+              location: c?.location || raw.location || undefined,
+              workMode: c?.workMode || raw.workMode || undefined,
               deadline: c?.deadline || undefined,
+              publishedAt: raw.publishedAt,
               sourceName: raw.sourceName,
               sourceUrl: raw.link,
               aiClassification: c?.aiClassification || 'Freelance Project',
@@ -828,19 +925,29 @@ async function startServer() {
             };
           });
           // Preserve overflow raw posts so results are never silently discarded
-          const overflowOpps: HiringOpportunity[] = rawPostsForAi.slice(20).map((raw, idx) => ({
-            id: sanitizeLeadId('opp_extra', `${raw.title}_${idx}`, idx + 20),
-            title: raw.title,
-            originalText: raw.snippet,
-            requiredService: cleanKeywords,
-            skillsRequired: [],
-            sourceName: raw.sourceName,
-            sourceUrl: raw.link,
-            aiClassification: 'Freelance Project',
-            confidenceScore: 68,
-            isDemo: false,
-            discoveredAt: now,
-          }));
+          const overflowOpps: HiringOpportunity[] = rawPostsForAi.slice(20).map((raw, idx) => {
+            const cleanBody = raw.cleanBody || cleanJobProse(raw.snippet, 900);
+            return {
+              id: sanitizeLeadId('opp_extra', `${raw.title}_${idx}`, idx + 20),
+              title: raw.title,
+              summary: summarizeJobContent(cleanBody, 200),
+              originalText: cleanBody,
+              companyName: raw.companyName || undefined,
+              companyLogo: raw.companyLogo,
+              requiredService: cleanKeywords,
+              skillsRequired: [],
+              budget: raw.budget,
+              location: raw.location,
+              workMode: raw.workMode,
+              publishedAt: raw.publishedAt,
+              sourceName: raw.sourceName,
+              sourceUrl: raw.link,
+              aiClassification: 'Freelance Project',
+              confidenceScore: 68,
+              isDemo: false,
+              discoveredAt: now,
+            };
+          });
           opportunities = [...classifiedOpps, ...overflowOpps];
         } catch {
           opportunities = jobsRes.opportunities;
@@ -850,6 +957,8 @@ async function startServer() {
       }
 
       const deduped = deduplicateOpportunities(opportunities);
+      await hydrateCompanyPhotosForOpportunities(deduped, String(country), 4).catch(() => undefined);
+
       const payload = {
         opportunities: deduped,
         providers: providerMessages,
@@ -1078,6 +1187,9 @@ async function startServer() {
       }
 
       const deduped = deduplicateJobListings(allJobs);
+      if (!controller.signal.aborted && deduped.results.length > 0) {
+        await hydrateCompanyPhotosForJobs(deduped.results, cleanCountry, 4).catch(() => undefined);
+      }
       const wasCancelled = controller.signal.aborted;
       const hasMoreProviders = Object.values(nextContinuation.queryCursors).some((c) => !c.exhausted);
 

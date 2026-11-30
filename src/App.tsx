@@ -336,7 +336,7 @@ function AppRouter() {
 
   // Public Website Pages
   return (
-    <div className="min-h-screen flex flex-col bg-white dark:bg-[#0B1221]">
+    <div className="min-h-screen flex flex-col bg-[#FAFAFC] dark:bg-[#080B14]">
       <PublicHeader
         currentPage={publicPage}
         onNavigate={setPublicPage}

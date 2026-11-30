@@ -160,8 +160,22 @@ export interface HiringOpportunity {
   id: string;
   ownerId?: string;
   title: string;
+  summary?: string;
   originalText: string;
   companyName?: string;
+  companyLogo?: string;
+  dataId?: string;
+  mainPhoto?: string;
+  photos?: BusinessPhoto[];
+  photoCount?: number;
+  photoCategories?: BusinessPhotoCategory[];
+  photosNextPageToken?: string | null;
+  photosLoaded?: boolean;
+  photosError?: string;
+  companyAddress?: string;
+  companyRating?: number;
+  companyReviewCount?: number;
+  companyMapsUrl?: string;
   requiredService?: string;
   skillsRequired: string[];
   budget?: string;
@@ -193,6 +207,8 @@ export interface JobListing {
   externalJobId?: string;
   title: string;
   company: string;
+  companyLogo?: string;
+  summary?: string;
   description: string;
   requirements: string[];
   skills: string[];
@@ -215,6 +231,18 @@ export interface JobListing {
   status: 'active' | 'expired' | 'removed' | 'flagged';
   possibleDuplicate?: boolean;
   duplicateReason?: string;
+  dataId?: string;
+  mainPhoto?: string;
+  photos?: BusinessPhoto[];
+  photoCount?: number;
+  photoCategories?: BusinessPhotoCategory[];
+  photosNextPageToken?: string | null;
+  photosLoaded?: boolean;
+  photosError?: string;
+  companyAddress?: string;
+  companyRating?: number;
+  companyReviewCount?: number;
+  companyMapsUrl?: string;
   isDemo: boolean;
 }
 

@@ -41,6 +41,11 @@ import {
 import {
   BusinessCardPhotoPreview,
   BusinessDetailGalleryModal,
+  CompanyLogoBadge,
+  CompanyPhotoGalleryModal,
+  CompanyPhotoStrip,
+  hasNamedCompany,
+  type CompanyMediaEntity,
 } from './BusinessPhotoGalleryModal';
 import { LeafletMap } from './LeafletMap';
 
@@ -1268,6 +1273,11 @@ export function HiringOpportunitiesView({
   const [loading, setLoading] = useState(false);
   const [opportunities, setOpportunities] = useState<HiringOpportunity[]>([]);
   const [providerAlerts, setProviderAlerts] = useState<Array<{ provider: string; configured: boolean; enabled: boolean; error?: string }>>([]);
+  const [expandedOpIds, setExpandedOpIds] = useState<Record<string, boolean>>({});
+  const [photoGalleryOp, setPhotoGalleryOp] = useState<HiringOpportunity | null>(null);
+  const [photoGalleryInitialIdx, setPhotoGalleryInitialIdx] = useState(0);
+  const [loadingOpPhotos, setLoadingOpPhotos] = useState<Record<string, boolean>>({});
+  const [loadingMoreOpPhotos, setLoadingMoreOpPhotos] = useState(false);
 
   const presetKeywords = [
     'Looking for a freelance video editor',
@@ -1306,6 +1316,120 @@ export function HiringOpportunitiesView({
       toast('Opportunity search failed', 'error', err instanceof Error ? err.message : undefined);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const toOpCompanyMediaEntity = (op: HiringOpportunity): CompanyMediaEntity => ({
+    id: op.id,
+    companyName: op.companyName,
+    companyLogo: op.companyLogo,
+    location: op.location,
+    dataId: op.dataId,
+    mainPhoto: op.mainPhoto,
+    photos: op.photos,
+    photoCount: op.photoCount,
+    photoCategories: op.photoCategories,
+    photosNextPageToken: op.photosNextPageToken,
+    photosLoaded: op.photosLoaded,
+    photosError: op.photosError,
+    companyAddress: op.companyAddress,
+    companyRating: op.companyRating,
+    companyReviewCount: op.companyReviewCount,
+    companyMapsUrl: op.companyMapsUrl,
+    isDemo: op.isDemo,
+  });
+
+  const handleLoadOpCompanyPhotos = async (
+    op: HiringOpportunity,
+    options?: {
+      categoryId?: string;
+      nextPageToken?: string;
+      forceRefresh?: boolean;
+      openGallery?: boolean;
+    }
+  ) => {
+    if (op.isDemo) return;
+    if (!hasNamedCompany(op.companyName) && !op.dataId) {
+      toast('No specific agency or company name on this post', 'info');
+      return;
+    }
+
+    const isPaginating = Boolean(options?.nextPageToken);
+    if (isPaginating) setLoadingMoreOpPhotos(true);
+    else setLoadingOpPhotos((prev) => ({ ...prev, [op.id]: true }));
+
+    try {
+      const res = await apiFetch<{
+        dataId: string;
+        photos: BusinessPhoto[];
+        categories: BusinessPhotoCategory[];
+        totalPhotos: number | null;
+        nextPageToken: string | null;
+        companyAddress?: string;
+        companyRating?: number;
+        companyReviewCount?: number;
+        companyMapsUrl?: string;
+        mainPhoto?: string;
+        error?: string;
+      }>('/api/discovery/company-photos', {
+        method: 'POST',
+        body: JSON.stringify({
+          companyName: op.companyName,
+          location: op.location || location,
+          country,
+          dataId: op.dataId,
+          categoryId: options?.categoryId,
+          nextPageToken: options?.nextPageToken,
+          forceRefresh: options?.forceRefresh,
+        }),
+      });
+
+      const mergeOp = (current: HiringOpportunity): HiringOpportunity => {
+        const mergedPhotos = isPaginating
+          ? [
+              ...(current.photos || []),
+              ...(res.photos || []).filter(
+                (p) => !(current.photos || []).some((e) => e.id === p.id || e.imageUrl === p.imageUrl)
+              ),
+            ]
+          : res.photos || [];
+        return {
+          ...current,
+          dataId: res.dataId || current.dataId,
+          mainPhoto:
+            res.mainPhoto ||
+            mergedPhotos[0]?.thumbnailUrl ||
+            mergedPhotos[0]?.imageUrl ||
+            current.mainPhoto,
+          photos: mergedPhotos,
+          photoCount: res.totalPhotos ?? (mergedPhotos.length || current.photoCount),
+          photoCategories:
+            res.categories && res.categories.length > 0 ? res.categories : current.photoCategories,
+          photosNextPageToken: res.nextPageToken,
+          photosLoaded: true,
+          photosError: res.error,
+          companyAddress: res.companyAddress || current.companyAddress,
+          companyRating: res.companyRating ?? current.companyRating,
+          companyReviewCount: res.companyReviewCount ?? current.companyReviewCount,
+          companyMapsUrl: res.companyMapsUrl || current.companyMapsUrl,
+        };
+      };
+
+      const updated = mergeOp(op);
+      setOpportunities((prev) => prev.map((item) => (item.id === op.id ? mergeOp(item) : item)));
+      setPhotoGalleryOp((prev) => (prev?.id === op.id ? mergeOp(prev) : prev));
+      if (options?.openGallery) {
+        setPhotoGalleryInitialIdx(0);
+        setPhotoGalleryOp(updated);
+      }
+      if (!res.photos?.length && !res.mainPhoto && res.error) {
+        toast('No Google Maps photos found', 'info', res.error);
+      }
+    } catch (err) {
+      toast('Could not load company photos', 'error', err instanceof Error ? err.message : undefined);
+    } finally {
+      if (isPaginating) setLoadingMoreOpPhotos(false);
+      else setLoadingOpPhotos((prev) => ({ ...prev, [op.id]: false }));
     }
   };
 
@@ -1482,74 +1606,151 @@ export function HiringOpportunitiesView({
         </div>
       ) : (
         <div className="space-y-4">
-          {visible.map((op) => (
-            <article key={op.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <div>
-                  <span className="font-semibold text-violet-600 dark:text-violet-400">{op.aiClassification}</span>
-                  <span className="mx-2">·</span>
-                  <span className="font-mono tabular-nums">AI Confidence {op.confidenceScore}%</span>
-                  {op.isDemo && <span className="ml-2">· Sample Demo</span>}
+          {visible.map((op) => {
+            const isExpanded = Boolean(expandedOpIds[op.id]);
+            const canExpand = op.originalText.length > 220;
+            const summaryOrShort = op.summary || op.originalText;
+            const canCheckPhotos = hasNamedCompany(op.companyName) && !op.isDemo;
+            const hasAnyPhotos = Boolean(op.mainPhoto || (op.photos && op.photos.length > 0));
+            return (
+              <article key={op.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-6">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <div>
+                    <span className="font-semibold text-violet-600 dark:text-violet-400">{op.aiClassification}</span>
+                    <span className="mx-2">·</span>
+                    <span className="font-mono tabular-nums">AI Confidence {op.confidenceScore}%</span>
+                    {op.isDemo && <span className="ml-2">· Sample Demo</span>}
+                  </div>
+                  <span>Source: {op.sourceName} {op.publishedAt ? `· ${op.publishedAt}` : ''}</span>
                 </div>
-                <span>Source: {op.sourceName} {op.publishedAt ? `· ${op.publishedAt}` : ''}</span>
-              </div>
 
-              <h3 className="mt-2 text-lg font-bold text-[#0B1221] dark:text-white">{op.title}</h3>
-              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-                {op.companyName || 'Company not stated'} · {op.location || 'Location not specified'}
-                {op.workMode ? ` · ${op.workMode}` : ''}
-                {op.budget ? ` · Budget: ${op.budget}` : ''}
-                {op.deadline ? ` · Deadline: ${op.deadline}` : ''}
-              </p>
+                <div className="mt-2.5 flex items-start gap-3">
+                  {(op.companyLogo || hasNamedCompany(op.companyName)) && (
+                    <CompanyLogoBadge companyName={op.companyName} logoUrl={op.companyLogo} />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-lg font-bold text-[#0B1221] dark:text-white leading-snug">{op.title}</h3>
+                    <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                      {op.companyName || 'Company not stated'} · {op.location || 'Location not specified'}
+                      {op.workMode ? ` · ${op.workMode}` : ''}
+                      {op.budget ? ` · Budget: ${op.budget}` : ''}
+                      {op.deadline ? ` · Deadline: ${op.deadline}` : ''}
+                    </p>
+                  </div>
+                </div>
 
-              <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed bg-slate-50 dark:bg-[#0B1221] p-3.5 rounded-xl border border-slate-100 dark:border-slate-800">
-                {op.originalText}
-              </p>
+                <div className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed bg-slate-50 dark:bg-[#0B1221] p-3.5 rounded-xl border border-slate-100 dark:border-slate-800">
+                  <p className={!isExpanded ? 'line-clamp-3' : 'whitespace-pre-line'}>
+                    {isExpanded ? op.originalText : summaryOrShort}
+                  </p>
+                  {canExpand && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedOpIds((prev) => ({ ...prev, [op.id]: !prev[op.id] }))
+                      }
+                      className="mt-2 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      {isExpanded ? 'Show less' : 'Read full post'}
+                    </button>
+                  )}
+                </div>
 
-              {op.skillsRequired.length > 0 && (
-                <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                  Skills extracted: {op.skillsRequired.join(' · ')}
-                </p>
-              )}
+                <CompanyPhotoStrip
+                  entity={toOpCompanyMediaEntity(op)}
+                  loadingPhotos={Boolean(loadingOpPhotos[op.id])}
+                  onOpenGallery={(idx = 0) => {
+                    setPhotoGalleryInitialIdx(idx);
+                    setPhotoGalleryOp(op);
+                  }}
+                  onFetchPhotos={() => handleLoadOpCompanyPhotos(op)}
+                />
 
-              <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2">
-                <button
-                  onClick={() =>
-                    onPitchOpportunity({
-                      name: op.companyName || op.title,
-                      context: `Hiring post (${op.aiClassification}): ${op.originalText}`,
-                      service: op.requiredService || keywords,
-                    })
-                  }
-                  className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
-                >
-                  Generate Pitch
-                </button>
-                <button
-                  onClick={() => handleSaveOpportunityToCrm(op)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  Add to CRM
-                </button>
-                <a
-                  href={op.sourceUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs text-blue-600 dark:text-blue-400 hover:underline"
-                >
-                  Original Listing <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-                <button
-                  onClick={() => handleReportOpportunity(op)}
-                  className="ml-auto p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
-                  title="Report inaccurate opportunity"
-                >
-                  <Flag className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </article>
-          ))}
+                {op.skillsRequired.length > 0 && (
+                  <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                    Skills extracted: {op.skillsRequired.slice(0, 6).join(' · ')}
+                  </p>
+                )}
+
+                <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() =>
+                      onPitchOpportunity({
+                        name: op.companyName || op.title,
+                        context: `Hiring post (${op.aiClassification}): ${op.summary || op.originalText.slice(0, 400)}`,
+                        service: op.requiredService || keywords,
+                      })
+                    }
+                    className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Generate Pitch
+                  </button>
+                  {canCheckPhotos && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hasAnyPhotos) {
+                          setPhotoGalleryInitialIdx(0);
+                          setPhotoGalleryOp(op);
+                        } else {
+                          handleLoadOpCompanyPhotos(op, { openGallery: true });
+                        }
+                      }}
+                      disabled={Boolean(loadingOpPhotos[op.id])}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      {hasAnyPhotos ? 'Photos' : loadingOpPhotos[op.id] ? 'Loading...' : 'Agency Photos'}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => handleSaveOpportunityToCrm(op)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Add to CRM
+                  </button>
+                  <a
+                    href={op.sourceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    Original Listing <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                  <button
+                    onClick={() => handleReportOpportunity(op)}
+                    className="ml-auto p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    title="Report inaccurate opportunity"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </article>
+            );
+          })}
         </div>
+      )}
+
+      {photoGalleryOp && (
+        <CompanyPhotoGalleryModal
+          entity={toOpCompanyMediaEntity(photoGalleryOp)}
+          initialPhotoIndex={photoGalleryInitialIdx}
+          loadingPhotos={Boolean(loadingOpPhotos[photoGalleryOp.id])}
+          loadingMorePhotos={loadingMoreOpPhotos}
+          onClose={() => setPhotoGalleryOp(null)}
+          onRefreshPhotos={() => handleLoadOpCompanyPhotos(photoGalleryOp, { forceRefresh: true })}
+          onLoadMorePhotos={(categoryId) =>
+            photoGalleryOp.photosNextPageToken
+              ? handleLoadOpCompanyPhotos(photoGalleryOp, {
+                  categoryId,
+                  nextPageToken: photoGalleryOp.photosNextPageToken,
+                })
+              : undefined
+          }
+          onSelectCategory={(categoryId) =>
+            handleLoadOpCompanyPhotos(photoGalleryOp, { categoryId, forceRefresh: true })
+          }
+        />
       )}
     </div>
   );

@@ -4,6 +4,7 @@ import {
   Bell,
   Bookmark,
   Briefcase,
+  Camera,
   CheckCircle2,
   ExternalLink,
   FileText,
@@ -31,6 +32,8 @@ import { persistJobsToFirestore } from '../lib/discoveryPersistence';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
   BulkResultLimit,
+  BusinessPhoto,
+  BusinessPhotoCategory,
   DiscoveryContinuation,
   DiscoveryRunProgress,
   DiscoveryTelemetry,
@@ -47,6 +50,13 @@ import {
   BulkProgressBanner,
   BulkTelemetryBar,
 } from './BulkSearchControls';
+import {
+  CompanyLogoBadge,
+  CompanyPhotoGalleryModal,
+  CompanyPhotoStrip,
+  hasNamedCompany,
+  type CompanyMediaEntity,
+} from './BusinessPhotoGalleryModal';
 
 const JOB_CATEGORIES = [
   'All Categories',
@@ -145,8 +155,13 @@ export function JobDiscoveryHub({
   const [appliedJobs, setAppliedJobs] = useState<JobApplication[]>([]);
   const [jobAlerts, setJobAlerts] = useState<JobAlert[]>([]);
 
-  // Detail & AI matching / drafting
+  // Detail, company media & AI matching / drafting
   const [selectedJob, setSelectedJob] = useState<JobListing | null>(null);
+  const [expandedModalDesc, setExpandedModalDesc] = useState(false);
+  const [photoGalleryJob, setPhotoGalleryJob] = useState<JobListing | null>(null);
+  const [photoGalleryInitialIdx, setPhotoGalleryInitialIdx] = useState(0);
+  const [loadingCompanyPhotoIds, setLoadingCompanyPhotoIds] = useState<Record<string, boolean>>({});
+  const [loadingMoreCompanyPhotos, setLoadingMoreCompanyPhotos] = useState(false);
   const [matchMap, setMatchMap] = useState<Record<string, JobMatchAnalysis>>({});
   const [matchingJobId, setMatchingJobId] = useState<string | null>(null);
   const [draftFormat, setDraftFormat] = useState<'Cover Letter' | 'Short Pitch' | 'Freelance Proposal'>('Cover Letter');
@@ -419,6 +434,125 @@ export function JobDiscoveryHub({
     }
   };
 
+  const toCompanyMediaEntity = (job: JobListing): CompanyMediaEntity => ({
+    id: job.id,
+    companyName: job.company,
+    companyLogo: job.companyLogo,
+    location: job.location,
+    dataId: job.dataId,
+    mainPhoto: job.mainPhoto,
+    photos: job.photos,
+    photoCount: job.photoCount,
+    photoCategories: job.photoCategories,
+    photosNextPageToken: job.photosNextPageToken,
+    photosLoaded: job.photosLoaded,
+    photosError: job.photosError,
+    companyAddress: job.companyAddress,
+    companyRating: job.companyRating,
+    companyReviewCount: job.companyReviewCount,
+    companyMapsUrl: job.companyMapsUrl,
+    isDemo: job.isDemo,
+  });
+
+  const handleLoadCompanyPhotos = async (
+    job: JobListing,
+    options?: {
+      categoryId?: string;
+      nextPageToken?: string;
+      forceRefresh?: boolean;
+      openGallery?: boolean;
+    }
+  ) => {
+    if (job.isDemo) return;
+    if (!hasNamedCompany(job.company) && !job.dataId) {
+      toast('No specific agency or company name on this post', 'info');
+      return;
+    }
+
+    const isPaginating = Boolean(options?.nextPageToken);
+    if (isPaginating) setLoadingMoreCompanyPhotos(true);
+    else setLoadingCompanyPhotoIds((prev) => ({ ...prev, [job.id]: true }));
+
+    try {
+      const res = await apiFetch<{
+        configured: boolean;
+        enabled: boolean;
+        dataId: string;
+        photos: BusinessPhoto[];
+        categories: BusinessPhotoCategory[];
+        totalPhotos: number | null;
+        nextPageToken: string | null;
+        companyAddress?: string;
+        companyRating?: number;
+        companyReviewCount?: number;
+        companyMapsUrl?: string;
+        mainPhoto?: string;
+        error?: string;
+      }>('/api/discovery/company-photos', {
+        method: 'POST',
+        body: JSON.stringify({
+          jobId: job.id,
+          companyName: job.company,
+          location: job.location,
+          country,
+          dataId: job.dataId,
+          categoryId: options?.categoryId,
+          nextPageToken: options?.nextPageToken,
+          forceRefresh: options?.forceRefresh,
+        }),
+      });
+
+      const mergeJob = (current: JobListing): JobListing => {
+        const mergedPhotos = isPaginating
+          ? [
+              ...(current.photos || []),
+              ...(res.photos || []).filter(
+                (p) => !(current.photos || []).some((e) => e.id === p.id || e.imageUrl === p.imageUrl)
+              ),
+            ]
+          : res.photos || [];
+        return {
+          ...current,
+          dataId: res.dataId || current.dataId,
+          mainPhoto:
+            res.mainPhoto ||
+            mergedPhotos[0]?.thumbnailUrl ||
+            mergedPhotos[0]?.imageUrl ||
+            current.mainPhoto,
+          photos: mergedPhotos,
+          photoCount: res.totalPhotos ?? (mergedPhotos.length || current.photoCount),
+          photoCategories:
+            res.categories && res.categories.length > 0 ? res.categories : current.photoCategories,
+          photosNextPageToken: res.nextPageToken,
+          photosLoaded: true,
+          photosError: res.error,
+          companyAddress: res.companyAddress || current.companyAddress,
+          companyRating: res.companyRating ?? current.companyRating,
+          companyReviewCount: res.companyReviewCount ?? current.companyReviewCount,
+          companyMapsUrl: res.companyMapsUrl || current.companyMapsUrl,
+        };
+      };
+
+      const updated = mergeJob(job);
+      setJobs((prev) => prev.map((item) => (item.id === job.id ? mergeJob(item) : item)));
+      setSelectedJob((prev) => (prev?.id === job.id ? mergeJob(prev) : prev));
+      setPhotoGalleryJob((prev) => (prev?.id === job.id ? mergeJob(prev) : prev));
+      if (options?.openGallery) {
+        setPhotoGalleryInitialIdx(0);
+        setPhotoGalleryJob(updated);
+      }
+
+      if (!res.photos?.length && !res.mainPhoto && res.error) {
+        toast('No Google Maps photos found', 'info', res.error);
+      }
+    } catch (err) {
+      toast('Could not load company photos', 'error', err instanceof Error ? err.message : undefined);
+    } finally {
+      if (isPaginating) setLoadingMoreCompanyPhotos(false);
+      else setLoadingCompanyPhotoIds((prev) => ({ ...prev, [job.id]: false }));
+    }
+  };
+
   const safeJobId = (raw: string) =>
     raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 120) || `job_${Date.now()}`;
 
@@ -585,6 +719,10 @@ export function JobDiscoveryHub({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {items.map((job) => {
           const match = matchMap[job.id];
+          const entity = toCompanyMediaEntity(job);
+          const summaryText = job.summary || job.description;
+          const canCheckPhotos = hasNamedCompany(job.company) && !job.isDemo;
+          const hasAnyPhotos = Boolean(job.mainPhoto || (job.photos && job.photos.length > 0));
           return (
             <article
               key={job.id}
@@ -604,25 +742,41 @@ export function JobDiscoveryHub({
                   )}
                 </div>
 
-                <h3 className="mt-1.5 text-lg font-bold text-[#0B1221] dark:text-white leading-snug">
-                  {job.title}
-                </h3>
-                <p className="mt-1 text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {job.company} · {job.location}
-                </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                <div className="mt-2.5 flex items-start gap-3">
+                  <CompanyLogoBadge companyName={job.company} logoUrl={job.companyLogo} />
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-lg font-bold text-[#0B1221] dark:text-white leading-snug">
+                      {job.title}
+                    </h3>
+                    <p className="mt-0.5 text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
+                      {job.company} · {job.location}
+                    </p>
+                  </div>
+                </div>
+
+                <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                   Salary: {job.salary || 'Not specified'} · Posted: {job.postedDate || 'Not specified'}
                 </p>
 
-                <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-3">
-                  {job.description}
+                <p className="mt-2.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-2">
+                  {summaryText}
                 </p>
 
                 {job.skills.length > 0 && (
-                  <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
-                    Skills: {job.skills.slice(0, 6).join(' · ')}
+                  <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 truncate">
+                    Skills: {job.skills.slice(0, 5).join(' · ')}
                   </p>
                 )}
+
+                <CompanyPhotoStrip
+                  entity={entity}
+                  loadingPhotos={Boolean(loadingCompanyPhotoIds[job.id])}
+                  onOpenGallery={(idx = 0) => {
+                    setPhotoGalleryInitialIdx(idx);
+                    setPhotoGalleryJob(job);
+                  }}
+                  onFetchPhotos={() => handleLoadCompanyPhotos(job)}
+                />
 
                 {match && (
                   <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
@@ -637,12 +791,31 @@ export function JobDiscoveryHub({
                 <button
                   onClick={() => {
                     setSelectedJob(job);
+                    setExpandedModalDesc(false);
                     setGeneratedDraft(null);
                   }}
                   className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   View &amp; Apply
                 </button>
+                {canCheckPhotos && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (hasAnyPhotos) {
+                        setPhotoGalleryInitialIdx(0);
+                        setPhotoGalleryJob(job);
+                      } else {
+                        handleLoadCompanyPhotos(job, { openGallery: true });
+                      }
+                    }}
+                    disabled={Boolean(loadingCompanyPhotoIds[job.id])}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    {hasAnyPhotos ? 'Photos' : loadingCompanyPhotoIds[job.id] ? 'Loading...' : 'Agency Photos'}
+                  </button>
+                )}
                 <button
                   onClick={() => handleAnalyzeMatch(job)}
                   disabled={matchingJobId === job.id}
@@ -1206,14 +1379,17 @@ export function JobDiscoveryHub({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 overflow-y-auto">
           <div className="max-w-2xl w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
-              <div>
-                <p className="text-xs text-slate-500">
-                  Type A: Hiring Opportunity · {selectedJob.sourceProvider} · {selectedJob.employmentType} · {selectedJob.workMode}
-                </p>
-                <h2 className="mt-1 text-xl font-bold text-[#0B1221] dark:text-white">{selectedJob.title}</h2>
-                <p className="text-sm text-slate-600 dark:text-slate-300">{selectedJob.company} · {selectedJob.location}</p>
+              <div className="flex items-start gap-3 min-w-0">
+                <CompanyLogoBadge companyName={selectedJob.company} logoUrl={selectedJob.companyLogo} />
+                <div className="min-w-0">
+                  <p className="text-xs text-slate-500">
+                    Type A: Hiring Opportunity · {selectedJob.sourceProvider} · {selectedJob.employmentType} · {selectedJob.workMode}
+                  </p>
+                  <h2 className="mt-1 text-xl font-bold text-[#0B1221] dark:text-white">{selectedJob.title}</h2>
+                  <p className="text-sm text-slate-600 dark:text-slate-300">{selectedJob.company} · {selectedJob.location}</p>
+                </div>
               </div>
-              <button onClick={() => setSelectedJob(null)} className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer">
+              <button onClick={() => setSelectedJob(null)} className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer shrink-0">
                 Close
               </button>
             </div>
@@ -1233,15 +1409,50 @@ export function JobDiscoveryHub({
               </div>
             </div>
 
-            <div className="space-y-2 text-sm text-slate-600 dark:text-slate-300">
-              <p className="text-xs font-semibold text-slate-900 dark:text-white">Role Description</p>
-              <p className="leading-relaxed whitespace-pre-line">{selectedJob.description}</p>
+            <CompanyPhotoStrip
+              entity={toCompanyMediaEntity(selectedJob)}
+              loadingPhotos={Boolean(loadingCompanyPhotoIds[selectedJob.id])}
+              onOpenGallery={(idx = 0) => {
+                setPhotoGalleryInitialIdx(idx);
+                setPhotoGalleryJob(selectedJob);
+              }}
+              onFetchPhotos={() => handleLoadCompanyPhotos(selectedJob)}
+            />
+
+            <div className="space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-900 dark:text-white">Role Overview</p>
+                {selectedJob.description.length > 450 && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedModalDesc((v) => !v)}
+                    className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    {expandedModalDesc ? 'Show less' : 'Show full description'}
+                  </button>
+                )}
+              </div>
+              {selectedJob.summary && (
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
+                  {selectedJob.summary}
+                </p>
+              )}
+              {selectedJob.description && (expandedModalDesc || !selectedJob.summary || selectedJob.description !== selectedJob.summary) && (
+                <p className="text-xs sm:text-sm leading-relaxed whitespace-pre-line text-slate-600 dark:text-slate-300">
+                  {expandedModalDesc || selectedJob.description.length <= 450
+                    ? selectedJob.description
+                    : `${selectedJob.description.slice(0, 450).trim()}...`}
+                </p>
+              )}
               {selectedJob.requirements.length > 0 && (
-                <ul className="list-disc pl-5 text-xs space-y-1 pt-1">
-                  {selectedJob.requirements.map((r) => (
-                    <li key={r}>{r}</li>
-                  ))}
-                </ul>
+                <div className="pt-1">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white mb-1">Key Highlights</p>
+                  <ul className="list-disc pl-5 text-xs space-y-1">
+                    {selectedJob.requirements.slice(0, 6).map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </div>
 
@@ -1340,6 +1551,28 @@ export function JobDiscoveryHub({
             </div>
           </div>
         </div>
+      )}
+
+      {photoGalleryJob && (
+        <CompanyPhotoGalleryModal
+          entity={toCompanyMediaEntity(photoGalleryJob)}
+          initialPhotoIndex={photoGalleryInitialIdx}
+          loadingPhotos={Boolean(loadingCompanyPhotoIds[photoGalleryJob.id])}
+          loadingMorePhotos={loadingMoreCompanyPhotos}
+          onClose={() => setPhotoGalleryJob(null)}
+          onRefreshPhotos={() => handleLoadCompanyPhotos(photoGalleryJob, { forceRefresh: true })}
+          onLoadMorePhotos={(categoryId) =>
+            photoGalleryJob.photosNextPageToken
+              ? handleLoadCompanyPhotos(photoGalleryJob, {
+                  categoryId,
+                  nextPageToken: photoGalleryJob.photosNextPageToken,
+                })
+              : undefined
+          }
+          onSelectCategory={(categoryId) =>
+            handleLoadCompanyPhotos(photoGalleryJob, { categoryId, forceRefresh: true })
+          }
+        />
       )}
     </div>
   );

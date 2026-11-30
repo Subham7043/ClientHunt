@@ -709,6 +709,22 @@ export function patchStoredBusinessLead(
   return true;
 }
 
+export function patchStoredJobListing(
+  uid: string,
+  jobId: string,
+  patch: Partial<JobListing>
+): boolean {
+  ensureStoreLoaded();
+  const bucket = storeState.users[uid]?.jobs as UserModuleBucket<JobListing> | undefined;
+  if (!bucket || !Array.isArray(bucket.items)) return false;
+  const idx = bucket.items.findIndex((item) => item.id === jobId);
+  if (idx === -1) return false;
+  bucket.items[idx] = { ...bucket.items[idx], ...patch };
+  bucket.lastUpdatedAt = new Date().toISOString();
+  scheduleStoreFlush();
+  return true;
+}
+
 export function queryStoredModuleResults<T = any>(
   uid: string,
   module: DiscoveryModule,

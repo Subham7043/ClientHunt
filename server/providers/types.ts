@@ -670,6 +670,17 @@ export function deduplicateJobListings(jobs: JobListing[]): {
       if (exactHit.description.length < job.description.length) {
         exactHit.description = job.description;
       }
+      if (!exactHit.summary && job.summary) exactHit.summary = job.summary;
+      if (!exactHit.companyLogo && job.companyLogo) exactHit.companyLogo = job.companyLogo;
+      if (!exactHit.dataId && job.dataId) exactHit.dataId = job.dataId;
+      if (!exactHit.mainPhoto && job.mainPhoto) exactHit.mainPhoto = job.mainPhoto;
+      if ((!exactHit.photos || exactHit.photos.length === 0) && job.photos?.length) {
+        exactHit.photos = job.photos;
+        exactHit.photoCount = job.photoCount ?? job.photos.length;
+        exactHit.photoCategories = job.photoCategories;
+        exactHit.photosNextPageToken = job.photosNextPageToken;
+        exactHit.photosLoaded = job.photosLoaded;
+      }
       duplicatesRemoved += 1;
       continue;
     }

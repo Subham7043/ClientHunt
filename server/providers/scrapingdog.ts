@@ -60,9 +60,13 @@ interface ScrapingdogJobResult {
   company_name?: string;
   location?: string;
   via?: string;
+  thumbnail?: string;
+  company_logo?: string;
+  logo?: string;
   description?: string;
   source_link?: string;
   share_link?: string;
+  extensions?: string[];
   detected_extensions?: {
     posted_at?: string;
     schedule_type?: string;
@@ -1283,8 +1287,71 @@ export async function searchScrapingdogGoogle(params: {
 }
 
 // ============================================================================
-// C. GOOGLE_JOBS_API — Token-Paginated Job Discovery Adapter
+// C. GOOGLE_JOBS_API — Token-Paginated Job Discovery + Clean Content Formatting
 // ============================================================================
+
+const GOOGLE_JOBS_TIMEOUT_MS = 24000;
+
+export function cleanJobProse(raw: string, maxChars = 1500): string {
+  if (!raw) return '';
+  let text = String(raw)
+    .replace(/\r\n/g, '\n')
+    .replace(/[\u2022\u25AA\u25CF\u25E6\u25B8]/g, '- ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^(job\s*description|about\s*(the\s*)?(role|job|position)|overview)\s*[:\-]?\s*/i, '')
+    .trim();
+
+  if (text.length <= maxChars) return text;
+  const sliced = text.slice(0, maxChars);
+  const lastPeriod = Math.max(sliced.lastIndexOf('. '), sliced.lastIndexOf('\n'));
+  if (lastPeriod > maxChars * 0.55) {
+    return `${sliced.slice(0, lastPeriod + 1).trim()}..`.replace(/\.\.$/, '');
+  }
+  const lastSpace = sliced.lastIndexOf(' ');
+  return `${(lastSpace > 80 ? sliced.slice(0, lastSpace) : sliced).trim()}...`;
+}
+
+export function summarizeJobContent(raw: string, maxChars = 200): string {
+  if (!raw) return '';
+  let flat = String(raw)
+    .replace(/^(company|location|budget|salary)\s*:[^.\n]+\.?\s*/gi, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\u2022\u25AA\u25CF\u25E6\u25B8•]/g, ' ')
+    .replace(/^(job\s*description|about\s*(the\s*)?(role|job|position)|overview|responsibilities|qualifications)\s*[:\-]?\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (flat.length <= maxChars) return flat;
+  const slice = flat.slice(0, maxChars);
+  const sentenceEnd = slice.search(/[.!?]\s+[A-Z]/);
+  if (sentenceEnd >= 60 && sentenceEnd < maxChars - 10) {
+    return slice.slice(0, sentenceEnd + 1).trim();
+  }
+  const lastSpace = slice.lastIndexOf(' ');
+  return `${(lastSpace > 60 ? slice.slice(0, lastSpace) : slice).trim()}...`;
+}
+
+function buildCleanGoogleJobsQuery(rawQuery: string, location?: string): string {
+  // Remove conversational filler phrases that trigger timeouts / 400 on Google Jobs
+  const cleanedRole = String(rawQuery || '')
+    .replace(/^(looking\s+for\s+(an?|the)?|need\s+(an?|the)?|hiring\s+(an?|the)?|want\s+to\s+hire\s+(an?|the)?)\s+/i, '')
+    .replace(/[(),]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const cleanedLoc = String(location || '')
+    .replace(/[(),]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanedLoc) return cleanedRole;
+  const firstLocToken = cleanedLoc.split(' ')[0]?.toLowerCase() || '';
+  if (firstLocToken && cleanedRole.toLowerCase().includes(firstLocToken)) {
+    return cleanedRole;
+  }
+  return `${cleanedRole} ${cleanedLoc}`.trim();
+}
 
 function normalizeEmploymentType(raw: string): JobEmploymentType {
   const s = raw.toLowerCase();
@@ -1331,6 +1398,7 @@ export async function searchGoogleJobsUnified(params: {
   rawCount: number;
   nextPageToken: string | null;
   estimatedTotalResults?: number | null;
+  httpStatus?: number;
   error?: string;
 }> {
   if (!isProviderEnabled('google_jobs')) {
@@ -1367,31 +1435,59 @@ export async function searchGoogleJobsUnified(params: {
 
   const cred = parseCredentialFormat(rawKey);
   const trackId: ProviderId = resolvedFrom === 'google_jobs' ? 'google_jobs' : resolvedFrom;
-  const { countryCode, googleDomain } = getCountryParams(params.country);
-  const fullQuery = `${params.query} ${params.location || ''}`.trim();
+  const { countryCode } = getCountryParams(params.country);
+  const primaryQuery = buildCleanGoogleJobsQuery(params.query, params.location);
 
-  const url = new URL(cred.baseUrl || 'https://api.scrapingdog.com/google_jobs');
-  url.searchParams.set('api_key', cred.apiKey);
-  url.searchParams.set('query', fullQuery);
-  url.searchParams.set('country', countryCode);
-  url.searchParams.set('domain', googleDomain);
-  url.searchParams.set('language', 'en');
-  if (params.nextPageToken) {
-    url.searchParams.set('next_page_token', params.nextPageToken);
-  }
-
-  try {
-    const res = await fetchWithRetry(
+  const executeGoogleJobsFetch = async (queryText: string, includeLang: boolean) => {
+    const url = new URL(cred.baseUrl || 'https://api.scrapingdog.com/google_jobs');
+    url.searchParams.set('api_key', cred.apiKey);
+    url.searchParams.set('query', queryText);
+    if (countryCode) {
+      url.searchParams.set('country', countryCode);
+    }
+    if (includeLang) {
+      url.searchParams.set('language', 'en');
+    }
+    if (params.nextPageToken) {
+      url.searchParams.set('next_page_token', params.nextPageToken);
+    }
+    return fetchWithRetry(
       url.toString(),
       {},
-      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'Google Jobs API' }
+      { timeoutMs: GOOGLE_JOBS_TIMEOUT_MS, maxRetries: 1, signal: params.signal, label: 'Google Jobs API' }
     );
+  };
+
+  try {
+    let res = await executeGoogleJobsFetch(primaryQuery, true);
+
+    // Self-healing fallback: if first page returns HTTP 400 with "something went wrong", retry once with simplified query & no extra params
+    if (!res.ok && res.status === 400 && !params.nextPageToken) {
+      const simplifiedQuery = buildCleanGoogleJobsQuery(params.query).split(' ').slice(0, 5).join(' ');
+      if (simplifiedQuery && simplifiedQuery !== primaryQuery) {
+        res = await executeGoogleJobsFetch(simplifiedQuery, false);
+      }
+    }
+
     if (!res.ok) {
       const text = await res.text();
-      const msg = `Google Jobs HTTP ${res.status}: ${text.slice(0, 160)}`;
-      recordProviderUsage(trackId, false, 0, msg, { endpoint: 'google_jobs' });
-      return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPageToken: null, error: msg };
+      const safeMsg = text.replace(/api_key=[^&\s"']+/gi, 'api_key=[REDACTED]').slice(0, 160);
+      const msg = `Google Jobs HTTP ${res.status}: ${safeMsg}`;
+      // Don't pollute provider failure logs when a pagination token on page 2+ simply expires/ends
+      if (!params.nextPageToken || res.status !== 400) {
+        recordProviderUsage(trackId, false, 0, msg, { endpoint: 'google_jobs' });
+      }
+      return {
+        configured: true,
+        enabled: true,
+        jobs: [],
+        rawCount: 0,
+        nextPageToken: null,
+        httpStatus: res.status,
+        error: msg,
+      };
     }
+
     const data = (await res.json()) as {
       jobs_results?: ScrapingdogJobResult[];
       next_page_token?: string;
@@ -1403,9 +1499,19 @@ export async function searchGoogleJobsUnified(params: {
       message?: string;
     };
     if (data.message && !data.jobs_results) {
-      recordProviderUsage(trackId, false, 0, data.message, { endpoint: 'google_jobs' });
-      return { configured: true, enabled: true, jobs: [], rawCount: 0, nextPageToken: null, error: data.message };
+      if (!params.nextPageToken) {
+        recordProviderUsage(trackId, false, 0, data.message, { endpoint: 'google_jobs' });
+      }
+      return {
+        configured: true,
+        enabled: true,
+        jobs: [],
+        rawCount: 0,
+        nextPageToken: null,
+        error: data.message,
+      };
     }
+
     recordProviderUsage(trackId, true, 5, undefined, {
       endpoint: 'google_jobs',
       confirmedRemainingCredits: extractConfirmedCredits(res),
@@ -1433,11 +1539,17 @@ export async function searchGoogleJobsUnified(params: {
     const jobs: JobListing[] = raw.map((job, idx) => {
       const applyLink = job.apply_options?.[0]?.link || job.source_link || job.share_link || '';
       const originalLink = job.source_link || job.share_link || applyLink;
-      const desc = (job.description || job.title || '').slice(0, 3500);
+      const cleanedDesc = cleanJobProse(job.description || job.title || '', 1600);
+      const summary = summarizeJobContent(cleanedDesc || job.title || '', 205);
       const schedule = job.detected_extensions?.schedule_type || '';
+      const rawLogo = job.thumbnail || job.company_logo || job.logo;
+      const companyLogo =
+        typeof rawLogo === 'string' && isSafePublicUrl(rawLogo) ? rawLogo.trim().slice(0, 600) : undefined;
       const requirements = (job.job_highlights || [])
         .flatMap((h) => h.items || [])
-        .slice(0, 15);
+        .map((item) => cleanJobProse(String(item), 180))
+        .filter(Boolean)
+        .slice(0, 6);
       const seed =
         job.job_id ||
         `${job.title || 'job'}_${job.company_name || ''}_${job.location || ''}_${idx}`;
@@ -1446,15 +1558,17 @@ export async function searchGoogleJobsUnified(params: {
         externalJobId: job.job_id ? String(job.job_id).slice(0, 120) : undefined,
         title: (job.title || 'Job Opportunity').slice(0, 220),
         company: (job.company_name || 'Company not specified').slice(0, 150),
-        description: desc,
+        companyLogo,
+        summary,
+        description: cleanedDesc,
         requirements,
-        skills: extractSkillsHeuristic(`${job.title || ''} ${desc}`),
+        skills: extractSkillsHeuristic(`${job.title || ''} ${cleanedDesc}`),
         category: params.category || undefined,
         location: (job.location || params.location || 'Not specified').slice(0, 150),
         country: params.country,
         employmentType: normalizeEmploymentType(`${schedule} ${job.title || ''}`),
         workMode: normalizeWorkMode(
-          `${job.location || ''} ${desc}`,
+          `${job.location || ''} ${cleanedDesc}`,
           job.detected_extensions?.work_from_home
         ),
         salary: job.detected_extensions?.salary ? job.detected_extensions.salary.slice(0, 110) : 'Not specified',
@@ -1557,6 +1671,12 @@ export async function searchGoogleJobsPaginated(params: {
       break;
     }
     if (res.error) {
+      // Scrapingdog Google Jobs often returns 400 when a page 2+ pagination token has no more pages
+      if (pageIdx > 0 && collected.length > 0 && res.httpStatus === 400) {
+        exhausted = true;
+        currentToken = null;
+        break;
+      }
       failedRequests += 1;
       errors.push(res.error);
       break;
@@ -1625,15 +1745,17 @@ export async function searchScrapingdogJobs(params: {
   const res = await searchGoogleJobsPaginated({
     query: params.query,
     country: params.country,
-    targetCount: 30,
-    maxPages: 3,
+    targetCount: 20,
+    maxPages: 2,
     signal: params.signal,
   });
   const opportunities: HiringOpportunity[] = res.jobs.map((j) => ({
     id: j.id,
     title: j.title,
-    originalText: j.description,
+    summary: j.summary || summarizeJobContent(j.description, 200),
+    originalText: cleanJobProse(j.description, 900),
     companyName: j.company !== 'Company not specified' ? j.company : undefined,
+    companyLogo: j.companyLogo,
     skillsRequired: j.skills,
     budget: j.salary !== 'Not specified' ? j.salary : undefined,
     location: j.location !== 'Not specified' ? j.location : undefined,
@@ -1659,7 +1781,7 @@ export async function searchScrapingdogJobs(params: {
     configured: res.configured,
     enabled: res.enabled,
     opportunities,
-    error: res.errors[0],
+    error: res.jobs.length > 0 ? undefined : res.errors[0],
   };
 }
 
@@ -1777,8 +1899,16 @@ export async function searchLinkedInJobs(params: {
     const now = new Date().toISOString();
     const jobs: JobListing[] = rawList.map((item, idx) => {
       const title = (item.job_position || 'LinkedIn Job Opportunity').slice(0, 220);
-      const desc = (item.job_description || `${title} at ${item.company_name || 'Hiring Organization'}`).slice(0, 3500);
+      const cleanedDesc = cleanJobProse(
+        item.job_description || `${title} at ${item.company_name || 'Hiring Organization'}`,
+        1600
+      );
+      const summary = summarizeJobContent(cleanedDesc, 205);
       const link = (item.job_link || '').slice(0, 590);
+      const companyLogo =
+        item.company_logo_url && isSafePublicUrl(item.company_logo_url)
+          ? item.company_logo_url.trim().slice(0, 600)
+          : undefined;
       const seed =
         item.job_id ||
         item.job_link ||
@@ -1788,14 +1918,16 @@ export async function searchLinkedInJobs(params: {
         externalJobId: item.job_id ? String(item.job_id).slice(0, 120) : undefined,
         title,
         company: (item.company_name || 'Company not specified').slice(0, 150),
-        description: desc,
+        companyLogo,
+        summary,
+        description: cleanedDesc,
         requirements: [],
-        skills: extractSkillsHeuristic(`${title} ${desc}`),
+        skills: extractSkillsHeuristic(`${title} ${cleanedDesc}`),
         category: params.category || undefined,
         location: (item.job_location || params.location || 'Not specified').slice(0, 150),
         country: params.country,
         employmentType: normalizeEmploymentType(`${item.employment_type || ''} ${title}`),
-        workMode: normalizeWorkMode(`${item.job_location || ''} ${title} ${desc}`),
+        workMode: normalizeWorkMode(`${item.job_location || ''} ${title} ${cleanedDesc}`),
         experienceLevel: item.seniority_level || undefined,
         salary: item.salary ? String(item.salary).slice(0, 110) : 'Not specified',
         postedDate: item.job_posting_date || 'Not specified',
@@ -1953,4 +2085,282 @@ function computeInitialHeuristicScore(input: {
   else if (typeof input.reviews === 'number' && input.reviews >= 40) score += 6;
   if (typeof input.rating === 'number' && input.rating >= 3.5 && input.rating <= 4.4) score += 8;
   return Math.min(96, Math.max(20, score));
+}
+
+// ============================================================================
+// E. AGENCY / COMPANY MAPS PHOTOS ENRICHMENT FOR HIRING & JOB LISTINGS
+// ============================================================================
+
+const GENERIC_COMPANY_RE = /^(company\s+not\s+specified|not\s+stated|not\s+specified|confidential|freelance|hiring\s+organization|self[\s-]employed|unknown|anonymous|n\/a)$/i;
+
+export interface CompanyPhotosResolution {
+  configured: boolean;
+  enabled: boolean;
+  cached: boolean;
+  dataId: string;
+  photos: BusinessPhoto[];
+  categories: BusinessPhotoCategory[];
+  totalPhotos: number | null;
+  nextPageToken: string | null;
+  companyAddress?: string;
+  companyRating?: number;
+  companyReviewCount?: number;
+  companyMapsUrl?: string;
+  mainPhoto?: string;
+  error?: string;
+}
+
+export async function resolveCompanyMapsPhotos(params: {
+  companyName: string;
+  location?: string;
+  country?: string;
+  dataId?: string;
+  categoryId?: string;
+  nextPageToken?: string;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}): Promise<CompanyPhotosResolution> {
+  const cleanCompany = String(params.companyName || '').trim().slice(0, 140);
+  if (!cleanCompany || GENERIC_COMPANY_RE.test(cleanCompany)) {
+    return {
+      configured: isProviderConfigured('google_maps_photos'),
+      enabled: isProviderEnabled('google_maps_photos'),
+      cached: false,
+      dataId: '',
+      photos: [],
+      categories: [],
+      totalPhotos: 0,
+      nextPageToken: null,
+      error: 'Company or agency name is not specified for this listing.',
+    };
+  }
+
+  let dataId = params.dataId ? String(params.dataId).trim().slice(0, 180) : '';
+  let companyAddress: string | undefined;
+  let companyRating: number | undefined;
+  let companyReviewCount: number | undefined;
+  let companyMapsUrl: string | undefined;
+  let fallbackMainPhoto: string | undefined;
+
+  const cleanCity = (params.location || '')
+    .split(',')[0]
+    .replace(/\b(remote|anywhere|hybrid|on-?site|india)\b/gi, '')
+    .trim() || 'Jaipur';
+  const cleanCountry = params.country || 'India';
+  const shortCompany =
+    cleanCompany
+      .replace(/\b(private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?|inc\.?|llc|llp)\b/gi, '')
+      .replace(/[,.]+$/, '')
+      .trim() || cleanCompany;
+  const mapLookupKey = `company_maps_place:${shortCompany.toLowerCase()}::${cleanCity.toLowerCase()}::${cleanCountry.toLowerCase()}`;
+
+  if (!dataId) {
+    const cachedPlace = !params.forceRefresh
+      ? getCachedResult<{ lead: BusinessLead | null }>(mapLookupKey)
+      : null;
+    let matchedLead: BusinessLead | null = cachedPlace ? cachedPlace.lead : null;
+
+    if (!cachedPlace) {
+      const mapsRes = await searchScrapingdogMaps({
+        query: shortCompany,
+        country: cleanCountry,
+        city: cleanCity,
+        category: 'Agency / Company',
+        service: '',
+        signal: params.signal,
+      });
+      const normComp = shortCompany.toLowerCase().replace(/[^a-z0-9]/g, '');
+      matchedLead =
+        mapsRes.leads.find((l) => {
+          const normLead = l.businessName.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return Boolean(l.dataId) && (normLead.includes(normComp.slice(0, 7)) || normComp.includes(normLead.slice(0, 7)));
+        }) ||
+        mapsRes.leads.find((l) => Boolean(l.dataId)) ||
+        null;
+      setCachedResult(mapLookupKey, { lead: matchedLead }, 30 * 60 * 1000);
+    }
+
+    if (matchedLead?.dataId) {
+      dataId = matchedLead.dataId;
+      companyAddress = matchedLead.address || matchedLead.location;
+      companyRating = matchedLead.rating;
+      companyReviewCount = matchedLead.reviewCount;
+      companyMapsUrl = matchedLead.sourceUrl;
+      fallbackMainPhoto = matchedLead.mainPhoto;
+    }
+  }
+
+  if (!dataId) {
+    return {
+      configured: isProviderConfigured('google_maps_photos'),
+      enabled: isProviderEnabled('google_maps_photos'),
+      cached: false,
+      dataId: '',
+      photos: [],
+      categories: [],
+      totalPhotos: 0,
+      nextPageToken: null,
+      error: `No Google Maps profile found for "${cleanCompany}".`,
+    };
+  }
+
+  const photoRes = await fetchGoogleMapsPhotos({
+    dataId,
+    categoryId: params.categoryId,
+    nextPageToken: params.nextPageToken,
+    forceRefresh: params.forceRefresh,
+    signal: params.signal,
+  });
+
+  const mainPhoto =
+    photoRes.photos[0]?.thumbnailUrl || photoRes.photos[0]?.imageUrl || fallbackMainPhoto;
+
+  return {
+    configured: photoRes.configured,
+    enabled: photoRes.enabled,
+    cached: photoRes.cached,
+    dataId,
+    photos: photoRes.photos,
+    categories: photoRes.categories,
+    totalPhotos: photoRes.totalPhotos,
+    nextPageToken: photoRes.nextPageToken,
+    companyAddress,
+    companyRating,
+    companyReviewCount,
+    companyMapsUrl,
+    mainPhoto,
+    error: photoRes.error,
+  };
+}
+
+export async function hydrateCompanyPhotosForJobs(
+  jobs: JobListing[],
+  country: string,
+  maxCompanies = 3
+): Promise<void> {
+  if (!isProviderEnabled('google_maps_photos')) return;
+  const { key } = getEffectiveProviderKey('google_maps_photos', ['google_maps_places', 'google_maps_search', 'scrapingdog']);
+  if (!key || jobs.length === 0) return;
+
+  const uniqueTargets: Array<{ company: string; location: string }> = [];
+  const seenCompanies = new Set<string>();
+  for (const job of jobs) {
+    const comp = (job.company || '').trim();
+    if (!comp || GENERIC_COMPANY_RE.test(comp)) continue;
+    const norm = comp.toLowerCase();
+    if (seenCompanies.has(norm)) continue;
+    seenCompanies.add(norm);
+    uniqueTargets.push({ company: comp, location: job.location });
+    if (uniqueTargets.length >= maxCompanies) break;
+  }
+
+  if (uniqueTargets.length === 0) return;
+
+  const resolvedMap = new Map<string, CompanyPhotosResolution>();
+  const batchController = new AbortController();
+  const timer = setTimeout(() => batchController.abort(), 16000);
+
+  try {
+    await Promise.all(
+      uniqueTargets.map(async (t) => {
+        try {
+          const res = await resolveCompanyMapsPhotos({
+            companyName: t.company,
+            location: t.location,
+            country,
+            signal: batchController.signal,
+          });
+          if (res.photos.length > 0 || res.mainPhoto) {
+            resolvedMap.set(t.company.toLowerCase(), res);
+          }
+        } catch {
+          // Non-fatal: company photos never block job results
+        }
+      })
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  for (const job of jobs) {
+    const match = resolvedMap.get((job.company || '').trim().toLowerCase());
+    if (!match) continue;
+    job.dataId = match.dataId;
+    job.mainPhoto = match.mainPhoto;
+    job.photos = match.photos.slice(0, 6);
+    job.photoCount = match.totalPhotos ?? match.photos.length;
+    job.photoCategories = match.categories;
+    job.photosNextPageToken = match.nextPageToken;
+    job.photosLoaded = true;
+    if (match.companyAddress) job.companyAddress = match.companyAddress;
+    if (match.companyRating != null) job.companyRating = match.companyRating;
+    if (match.companyReviewCount != null) job.companyReviewCount = match.companyReviewCount;
+    if (match.companyMapsUrl) job.companyMapsUrl = match.companyMapsUrl;
+  }
+}
+
+export async function hydrateCompanyPhotosForOpportunities(
+  opportunities: HiringOpportunity[],
+  country: string,
+  maxCompanies = 3
+): Promise<void> {
+  if (!isProviderEnabled('google_maps_photos')) return;
+  const { key } = getEffectiveProviderKey('google_maps_photos', ['google_maps_places', 'google_maps_search', 'scrapingdog']);
+  if (!key || opportunities.length === 0) return;
+
+  const uniqueTargets: Array<{ company: string; location: string }> = [];
+  const seenCompanies = new Set<string>();
+  for (const op of opportunities) {
+    const comp = (op.companyName || '').trim();
+    if (!comp || GENERIC_COMPANY_RE.test(comp)) continue;
+    const norm = comp.toLowerCase();
+    if (seenCompanies.has(norm)) continue;
+    seenCompanies.add(norm);
+    uniqueTargets.push({ company: comp, location: op.location || '' });
+    if (uniqueTargets.length >= maxCompanies) break;
+  }
+
+  if (uniqueTargets.length === 0) return;
+
+  const resolvedMap = new Map<string, CompanyPhotosResolution>();
+  const batchController = new AbortController();
+  const timer = setTimeout(() => batchController.abort(), 16000);
+
+  try {
+    await Promise.all(
+      uniqueTargets.map(async (t) => {
+        try {
+          const res = await resolveCompanyMapsPhotos({
+            companyName: t.company,
+            location: t.location,
+            country,
+            signal: batchController.signal,
+          });
+          if (res.photos.length > 0 || res.mainPhoto) {
+            resolvedMap.set(t.company.toLowerCase(), res);
+          }
+        } catch {
+          // Non-fatal
+        }
+      })
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  for (const op of opportunities) {
+    const match = resolvedMap.get((op.companyName || '').trim().toLowerCase());
+    if (!match) continue;
+    op.dataId = match.dataId;
+    op.mainPhoto = match.mainPhoto;
+    op.photos = match.photos.slice(0, 6);
+    op.photoCount = match.totalPhotos ?? match.photos.length;
+    op.photoCategories = match.categories;
+    op.photosNextPageToken = match.nextPageToken;
+    op.photosLoaded = true;
+    if (match.companyAddress) op.companyAddress = match.companyAddress;
+    if (match.companyRating != null) op.companyRating = match.companyRating;
+    if (match.companyReviewCount != null) op.companyReviewCount = match.companyReviewCount;
+    if (match.companyMapsUrl) op.companyMapsUrl = match.companyMapsUrl;
+  }
 }
