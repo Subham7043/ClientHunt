@@ -312,26 +312,45 @@ export async function searchScrapingdogMaps(params: {
 
   const { countryCode, googleDomain } = getCountryParams(params.country);
   const endpointBase = cred.baseUrl || 'https://api.scrapingdog.com/google_maps';
-  const url = new URL(endpointBase);
-  url.searchParams.set('api_key', cred.apiKey);
-  url.searchParams.set('query', fullQuery);
-  url.searchParams.set('country', countryCode);
-  url.searchParams.set('domain', googleDomain);
-  url.searchParams.set('language', 'en');
-  if (ll) {
-    url.searchParams.set('ll', ll);
-  }
-  url.searchParams.set('page', String(pageOffset));
+
+  const buildMapsUrl = (useExtraGeo: boolean) => {
+    const u = new URL(endpointBase);
+    u.searchParams.set('api_key', cred.apiKey);
+    u.searchParams.set('query', fullQuery);
+    u.searchParams.set('country', countryCode);
+    if (useExtraGeo) {
+      u.searchParams.set('domain', googleDomain);
+      u.searchParams.set('language', 'en');
+      if (ll) {
+        u.searchParams.set('ll', ll);
+      }
+    }
+    if (pageOffset > 0) {
+      u.searchParams.set('page', String(pageOffset));
+    }
+    return u;
+  };
 
   try {
-    const res = await fetchWithRetry(
-      url.toString(),
+    let res = await fetchWithRetry(
+      buildMapsUrl(true).toString(),
       {},
-      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 2, signal: params.signal, label: 'Google Maps Search' }
+      { timeoutMs: 22000, maxRetries: 1, signal: params.signal, label: 'Google Maps Search' }
     );
+
+    // Self-heal on first-page HTTP 400 by retrying with minimal query+country (omitting domain/ll)
+    if (!res.ok && res.status === 400 && pageOffset === 0) {
+      res = await fetchWithRetry(
+        buildMapsUrl(false).toString(),
+        {},
+        { timeoutMs: 22000, maxRetries: 0, signal: params.signal, label: 'Google Maps Search Fallback' }
+      );
+    }
+
     if (!res.ok) {
       const text = await res.text();
-      const msg = `Google Maps Search HTTP ${res.status}: ${text.slice(0, 160)}`;
+      const safeText = text.replace(/api_key=[^&\s"']+/gi, 'api_key=[REDACTED]').slice(0, 160);
+      const msg = `Google Maps Search HTTP ${res.status}: ${safeText}`;
       recordProviderUsage(resolvedFrom, false, 0, msg, { endpoint: 'google_maps' });
       return {
         configured: true,
@@ -549,6 +568,13 @@ export async function searchScrapingdogMapsPaginated(params: {
     }
 
     if (pageRes.error) {
+      // On subsequent pages when results already exist, treat provider 400 / no-more-results cleanly as exhausted
+      if (p > 0 && collected.length > 0 && /HTTP 400|no.*result|not found/i.test(pageRes.error)) {
+        currentOffset = null;
+        currentToken = null;
+        exhausted = true;
+        break;
+      }
       failedRequests += 1;
       errors.push(pageRes.error);
       break;
@@ -747,9 +773,10 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
     }
   }
 
-  // Branch 2: Scrapingdog /google_maps/places (resolve data_id/place_id via Maps Search if missing)
+  // Branch 2: Scrapingdog /google_maps/places (resolve data_id/place_id via Maps Search if missing or non-Google ID)
   let resolvedDataId = params.dataId;
-  let resolvedProviderId = params.providerId;
+  const rawPid = (params.providerId || '').trim();
+  let resolvedProviderId = rawPid && !/^(osm_|fsq_)/i.test(rawPid) ? rawPid : undefined;
   if (!resolvedDataId && !resolvedProviderId && params.businessName) {
     const lookup = await searchScrapingdogMaps({
       query: params.businessName,
@@ -758,7 +785,7 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
       category: 'Business',
       service: '',
     });
-    const matched = lookup.leads[0];
+    const matched = lookup.leads.find((l) => Boolean(l.dataId) || Boolean(l.providerId)) || lookup.leads[0];
     if (matched) {
       resolvedDataId = matched.dataId;
       resolvedProviderId = matched.providerId;
@@ -787,7 +814,7 @@ export async function enrichPlaceWithGoogleMapsPlaces(params: {
     const res = await fetchWithRetry(
       url.toString(),
       {},
-      { timeoutMs: SCRAPINGDOG_TIMEOUT_MS, maxRetries: 1, label: 'Google Maps Places' }
+      { timeoutMs: 22000, maxRetries: 1, label: 'Google Maps Places' }
     );
     if (!res.ok) {
       const text = await res.text();

@@ -31,6 +31,7 @@ import type {
   DiscoveryTelemetry,
   HiringOpportunity,
   PaginatedDiscoveryStoreResponse,
+  PitchTarget,
 } from '../types/domain';
 import {
   BulkLimitSelector,
@@ -110,7 +111,7 @@ export function DiscoverLeadsView({
   onSwitchToAdminProviders,
 }: {
   onAnalyzeLead: (lead: BusinessLead) => void;
-  onPitchLead: (target: { name: string; context: string; service?: string }) => void;
+  onPitchLead: (target: PitchTarget) => void;
   onSwitchToAdminProviders?: () => void;
 }) {
   const { firebaseUser, isAdmin } = useAuth();
@@ -467,12 +468,13 @@ export function DiscoverLeadsView({
     try {
       const res = await apiFetch<{
         configured: boolean;
-        enriched: boolean;
+        enriched: boolean | Partial<BusinessLead> | null;
         error?: string;
-        details?: Partial<BusinessLead>;
+        details?: Partial<BusinessLead> | null;
       }>('/api/discovery/places-enrich', {
         method: 'POST',
         body: JSON.stringify({
+          leadId: lead.id,
           providerId: lead.providerId,
           dataId: lead.dataId,
           businessName: lead.businessName,
@@ -484,25 +486,30 @@ export function DiscoverLeadsView({
         toast('Google Maps Places API not configured', 'info', 'Configure GOOGLE_MAPS_PLACES_API in server secrets or Admin Data Sources.');
         return;
       }
-      if (!res.enriched || !res.details) {
+      const enrichedFields =
+        res.details ||
+        (res.enriched && typeof res.enriched === 'object' ? res.enriched : null);
+      if (!enrichedFields) {
         toast('Places enrichment returned no additional fields', 'info', res.error);
         return;
       }
       const mergeLead = (item: BusinessLead): BusinessLead => ({
         ...item,
-        dataId: res.details?.dataId || item.dataId,
-        providerId: res.details?.providerId || item.providerId,
-        mainPhoto: res.details?.mainPhoto || item.mainPhoto,
-        address: res.details?.address || item.address,
-        website: res.details?.website || item.website,
-        hasWebsite: Boolean(res.details?.website || item.website),
-        publicPhone: res.details?.publicPhone || item.publicPhone,
-        rating: res.details?.rating ?? item.rating,
-        reviewCount: res.details?.reviewCount ?? item.reviewCount,
-        openingHours: res.details?.openingHours?.length ? res.details.openingHours : item.openingHours,
-        sourceUrl: res.details?.sourceUrl || item.sourceUrl,
+        dataId: enrichedFields.dataId || item.dataId,
+        providerId: enrichedFields.providerId || item.providerId,
+        mainPhoto: enrichedFields.mainPhoto || item.mainPhoto,
+        address: enrichedFields.address || item.address,
+        website: enrichedFields.website || item.website,
+        hasWebsite: Boolean(enrichedFields.website || item.website),
+        publicPhone: enrichedFields.publicPhone || item.publicPhone,
+        rating: enrichedFields.rating ?? item.rating,
+        reviewCount: enrichedFields.reviewCount ?? item.reviewCount,
+        openingHours: enrichedFields.openingHours?.length ? enrichedFields.openingHours : item.openingHours,
+        latitude: enrichedFields.latitude ?? item.latitude,
+        longitude: enrichedFields.longitude ?? item.longitude,
+        sourceUrl: enrichedFields.sourceUrl || item.sourceUrl,
         placesEnriched: true,
-        placesEnrichedAt: res.details?.placesEnrichedAt || new Date().toISOString(),
+        placesEnrichedAt: enrichedFields.placesEnrichedAt || new Date().toISOString(),
       });
       setLeads((prev) => prev.map((l) => (l.id === lead.id ? mergeLead(l) : l)));
       setSelectedLead((prev) => (prev && prev.id === lead.id ? mergeLead(prev) : prev));
@@ -1112,8 +1119,30 @@ export function DiscoverLeadsView({
                   onClick={() =>
                     onPitchLead({
                       name: lead.businessName,
-                      context: `${lead.category} in ${lead.location}. ${lead.website ? `Website: ${lead.website}. ` : 'No website listed. '}${lead.aiExplanation}`,
+                      context: `${lead.category} in ${lead.address || lead.location}. ${
+                        lead.website ? `Website: ${lead.website}. ` : 'No website listed. '
+                      }${lead.instagramUrl ? `Instagram: ${lead.instagramUrl}. ` : 'No Instagram URL listed. '}${
+                        typeof lead.rating === 'number'
+                          ? `Rating: ${lead.rating.toFixed(1)} (${lead.reviewCount ?? 0} reviews). `
+                          : ''
+                      }${lead.aiExplanation}`,
                       service: lead.suggestedServices[0] || service,
+                      details: {
+                        category: lead.category,
+                        location: lead.location,
+                        address: lead.address,
+                        website: lead.website,
+                        instagramUrl: lead.instagramUrl,
+                        publicPhone: lead.publicPhone,
+                        publicEmail: lead.publicEmail,
+                        openingHours: lead.openingHours,
+                        rating: lead.rating,
+                        reviewCount: lead.reviewCount,
+                        photoCount: lead.photos?.length || (lead.mainPhoto ? 1 : 0),
+                        source: lead.source,
+                        suggestedServices: lead.suggestedServices,
+                        aiExplanation: lead.aiExplanation,
+                      },
                     })
                   }
                   className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
@@ -1260,7 +1289,7 @@ export function HiringOpportunitiesView({
   onPitchOpportunity,
   onSwitchToAdminProviders,
 }: {
-  onPitchOpportunity: (target: { name: string; context: string; service?: string }) => void;
+  onPitchOpportunity: (target: PitchTarget) => void;
   onSwitchToAdminProviders?: () => void;
 }) {
   const { firebaseUser, isAdmin } = useAuth();
@@ -1677,8 +1706,17 @@ export function HiringOpportunitiesView({
                     onClick={() =>
                       onPitchOpportunity({
                         name: op.companyName || op.title,
-                        context: `Hiring post (${op.aiClassification}): ${op.summary || op.originalText.slice(0, 400)}`,
+                        context: `Hiring post (${op.aiClassification}) in ${op.location || location}: ${op.summary || op.originalText.slice(0, 500)}`,
                         service: op.requiredService || keywords,
+                        details: {
+                          location: op.location || location,
+                          classification: op.aiClassification,
+                          skillsRequired: op.skillsRequired,
+                          budget: op.budget || undefined,
+                          workMode: op.workMode || undefined,
+                          source: op.sourceName,
+                          website: op.sourceUrl,
+                        },
                       })
                     }
                     className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"

@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   AiTelemetryEntry,
   BusinessLead,
@@ -8,13 +8,16 @@ import type {
   JobMatchAnalysis,
   LeadAnalysis,
   PitchChannel,
+  PitchGenerationResult,
+  PitchLanguage,
+  PitchTargetDetails,
   PitchTone,
   ScholarshipEligibilityResult,
   ScholarshipRecord,
   ScholarshipSourceType,
   StudentProfile,
 } from '../src/types/domain.ts';
-import { isProviderEnabled, recordProviderUsage } from './providers/types.ts';
+import { getProviderKey, isProviderEnabled, recordProviderUsage } from './providers/types.ts';
 
 const aiTelemetryLog: AiTelemetryEntry[] = [];
 
@@ -30,7 +33,7 @@ export function getAiTelemetry(): AiTelemetryEntry[] {
 }
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = (getProviderKey('gemini') || process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
@@ -42,6 +45,54 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function parseGeminiJson<T = Record<string, any>>(rawText: string | undefined, fallback: T): T {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return fallback;
+  const cleaned = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
+}
+
+async function generateWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < maxAttempts; i += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient =
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.toLowerCase().includes('high demand') ||
+        msg.toLowerCase().includes('temporarily');
+      if (!isTransient || i === maxAttempts - 1) {
+        throw err;
+      }
+      const delayMs = 900 * Math.pow(2, i) + Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastErr;
 }
 
 export async function classifyHiringPosts(
@@ -267,62 +318,209 @@ ${JSON.stringify(factsPayload)}
 export async function generatePitchWithGemini(params: {
   targetName: string;
   targetContext: string;
+  targetDetails?: PitchTargetDetails;
   service: string;
   skills: string[];
   portfolioLink: string;
+  freelancerName?: string;
+  freelancerHeadline?: string;
+  freelancerBio?: string;
   channel: PitchChannel;
   tone: PitchTone;
-}): Promise<{ subject: string; body: string }> {
+  language?: PitchLanguage;
+}): Promise<PitchGenerationResult> {
   if (!isProviderEnabled('gemini')) {
     throw new Error('Gemini AI provider is disabled by admin.');
   }
   const ai = getGeminiClient();
+  const language: PitchLanguage = params.language || 'English';
+  const details = params.targetDetails || {};
 
-  const prompt = `Write a personalized outreach pitch for a freelancer.
-Target Business or Opportunity: ${params.targetName}
-Verified Public Context: ${params.targetContext}
-Freelancer Service: ${params.service}
-Relevant Skills: ${params.skills.join(', ')}
-Portfolio Link: ${params.portfolioLink || 'Available on request'}
-Outreach Channel: ${params.channel}
-Tone: ${params.tone}
+  const targetProfilePayload = {
+    name: params.targetName,
+    category: details.category || null,
+    location: details.location || null,
+    address: details.address || null,
+    website: details.website || 'Not listed / missing',
+    instagramUrl: details.instagramUrl || 'Not listed / missing',
+    publicPhone: details.publicPhone || 'Not listed',
+    publicEmail: details.publicEmail || 'Not listed',
+    openingHours: details.openingHours || 'Not listed',
+    rating: details.rating ?? null,
+    reviewCount: details.reviewCount ?? null,
+    photoCount: details.photoCount ?? null,
+    source: details.source || null,
+    classification: details.classification || null,
+    budget: details.budget || null,
+    workMode: details.workMode || null,
+    skillsRequired: details.skillsRequired || [],
+    suggestedServices: details.suggestedServices || [],
+    priorImprovementAreas: details.improvementAreas || [],
+    priorOpportunities: details.potentialOpportunities || [],
+    notesAndContext: params.targetContext || '',
+  };
 
-REQUIREMENTS:
-- Reference at least one specific verified observation from the context above (never fabricate stats, traffic numbers, or fake claims).
-- Explain the freelancer's service clearly with a concrete value proposition.
-- Include a respectful, low-friction call to action.
-- Tailor length & formatting to ${params.channel} (e.g. concise for Instagram DM / WhatsApp, crisp subject + structured body for Email, conversational for LinkedIn).
-- Do not sound spammy or make exaggerated guarantees.`;
+  const freelancerPayload = {
+    name: params.freelancerName || 'Freelancer / Digital Specialist',
+    headline: params.freelancerHeadline || params.service,
+    bio: params.freelancerBio || null,
+    primaryService: params.service,
+    skills: params.skills,
+    portfolioLink: params.portfolioLink || 'Available on request',
+  };
+
+  const channelGuide: Record<PitchChannel, string> = {
+    Email:
+      'Write a crisp, high-converting cold email (130-210 words) with clear paragraphs, 2-3 short scannable bullet points on what we can deliver, and a low-friction CTA.',
+    'Instagram DM':
+      'Write a warm, human, mobile-first Instagram DM (70-120 words) in 3 short conversational paragraphs—no formal email subject/sign-off inside the body, friendly local hook, gap noticed, and easy question CTA.',
+    LinkedIn:
+      'Write a sharp professional LinkedIn message (90-150 words) connecting their business/location or hiring signal with concrete expertise and a light conversation starter.',
+    WhatsApp:
+      'Write a respectful, direct WhatsApp business message (80-140 words) with short scannable lines, clear local greeting, exact gaps noticed, what we can provide, and a quick reply prompt.',
+  };
+
+  const languageGuide =
+    language === 'Hinglish'
+      ? 'Write the pitch message body and subject in natural, polite Hinglish (clean mix of conversational Hindi + English business terms written in Latin script, e.g., "Namaste", "aapke", "website", "local reach"). Keep analysis bullet points clear in English/Hinglish.'
+      : language === 'Hindi'
+        ? 'Write the pitch message body and subject in polite, natural professional Hindi (Devanagari script with clear business terms where natural). Keep analysis concise and clear.'
+        : 'Write the pitch in natural, crisp, fluent English.';
+
+  const systemInstruction = `You are a senior B2B freelance strategist and outreach copywriter at ClientHunt AI.
+Your job is to:
+1. Analyze EVERY available fact about the target business/opportunity—especially their exact location/city/area, category, rating/reviews, website presence, Instagram/social presence, photos, contact availability, and context notes.
+2. Identify real, evidence-backed gaps ("what is missing / can be improved") strictly from the provided data—NEVER fabricate stats, traffic numbers, or claim something is missing if the data shows it exists.
+3. Map what the freelancer/agency can concretely provide using their stated service, skills, bio, and portfolio link to solve those exact gaps.
+4. Draft a complete, natural, persuasive, ready-to-send outreach pitch in the requested channel, tone, and language. You MUST always populate every required JSON field including a thorough, non-empty "body".`;
+
+  const prompt = `Analyze the target business/opportunity and craft a tailored outreach pitch.
+
+TARGET DETAILS & LOCATION:
+${JSON.stringify(targetProfilePayload, null, 2)}
+
+OUR FREELANCER / AGENCY CAPABILITIES:
+${JSON.stringify(freelancerPayload, null, 2)}
+
+OUTREACH CONFIGURATION:
+- Channel: ${params.channel} (${channelGuide[params.channel]})
+- Tone: ${params.tone}
+- Language: ${language} (${languageGuide})
+
+INSTRUCTIONS:
+1. In "businessSummary": Summarize the business, its location/area, category, and current digital footprint in 2 clear sentences.
+2. In "gapsIdentified": List 3 to 5 specific gaps or missed growth opportunities grounded strictly in the target details above (e.g., if website is missing, explain the booking/discoverability impact in their city/area; if Instagram is missing, mention missed local social reach; if reviews/photos are low or website exists but needs conversion/SEO/content upgrades, state that honestly).
+3. In "whatWeCanProvide": List 3 to 5 concrete deliverables/solutions we can offer based on our service (${params.service}) and skills (${params.skills.join(', ') || params.service}) that directly fix those gaps.
+4. In "pitchAngle": State the sharp 1-sentence outreach hook connecting their location/gap to our deliverable.
+5. In "subject": Write a specific, non-spammy subject line referencing their business name or location/idea.
+6. In "body": Write the complete, polished, ready-to-send outreach message body tailored to ${params.channel} and ${params.tone} tone. Include:
+   - A personalized greeting & location-aware observation referencing verified facts from their profile
+   - Plain-spoken mention of 1-2 specific gaps/opportunities noticed
+   - Concrete explanation of what we can build/provide for them (with specific deliverables, not vague fluff)
+   - Portfolio mention if provided (${params.portfolioLink || 'none provided—offer to share relevant samples on reply'})
+   - A respectful, low-friction call to action
+   - Natural sign-off using ${params.freelancerName || '[Your Name]'}
+   - Format "body" with real newline paragraph breaks (\\n\\n between sections and \\n- for bullet items) so it reads cleanly, never as one flat block of text.
+   NEVER return an empty or one-line body.`;
+
+  const schema = {
+    type: Type.OBJECT,
+    properties: {
+      businessSummary: {
+        type: Type.STRING,
+        description: '2-sentence summary of the target business, place/location, and current online presence.',
+      },
+      gapsIdentified: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '3 to 5 specific gaps or improvement areas found from the provided business details.',
+      },
+      whatWeCanProvide: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '3 to 5 concrete deliverables the freelancer can provide to solve the identified gaps.',
+      },
+      pitchAngle: {
+        type: Type.STRING,
+        description: 'Core 1-sentence strategic angle connecting the gap to the freelancer service.',
+      },
+      subject: {
+        type: Type.STRING,
+        description: 'Tailored outreach subject line.',
+      },
+      body: {
+        type: Type.STRING,
+        description: 'Full, ready-to-send outreach message body with proper \\n\\n paragraph breaks. Must NEVER be empty.',
+      },
+    },
+    required: ['businessSummary', 'gapsIdentified', 'whatWeCanProvide', 'pitchAngle', 'subject', 'body'],
+  };
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            subject: { type: Type.STRING },
-            body: { type: Type.STRING },
+    let parsed: Record<string, any> = {};
+    let extractedBody = '';
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await generateWithTransientRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents:
+            attempt === 0
+              ? prompt
+              : `${prompt}\n\nCRITICAL REMINDER: Previous response had an incomplete message body. You MUST write a complete, multi-paragraph, ready-to-send outreach message in the "body" field (minimum 60 words).`,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: schema,
           },
-        },
-      },
-    });
+        })
+      );
+
+      parsed = parseGeminiJson<Record<string, any>>(response.text, {});
+      extractedBody = String(
+        parsed.body || parsed.messageBody || parsed.message || parsed.pitch || ''
+      ).trim();
+
+      if (extractedBody.length >= 25) {
+        break;
+      }
+    }
+
+    if (extractedBody.length < 25) {
+      throw new Error('Gemini returned an empty pitch message body. Please try again.');
+    }
+
+    const gapsIdentified = Array.isArray(parsed.gapsIdentified)
+      ? parsed.gapsIdentified.map((g: unknown) => String(g).trim()).filter(Boolean)
+      : [];
+    const whatWeCanProvide = Array.isArray(parsed.whatWeCanProvide)
+      ? parsed.whatWeCanProvide.map((w: unknown) => String(w).trim()).filter(Boolean)
+      : [];
+
+    const result: PitchGenerationResult = {
+      subject: String(parsed.subject || '').trim() || `Growth idea for ${params.targetName}`,
+      body: extractedBody,
+      businessSummary:
+        String(parsed.businessSummary || '').trim() ||
+        `${params.targetName}${details.location ? ` in ${details.location}` : ''} evaluated for ${params.service}.`,
+      gapsIdentified,
+      whatWeCanProvide,
+      pitchAngle:
+        String(parsed.pitchAngle || '').trim() ||
+        `Bridging visible digital gaps with tailored ${params.service}.`,
+    };
+
     recordProviderUsage('gemini', true, 1, undefined, { endpoint: 'generatePitchWithGemini' });
-    const parsed = JSON.parse((response.text ?? '{}').trim());
     pushTelemetry({
       id: `ai_${Date.now()}`,
       task: 'pitch',
       target: `${params.targetName} (${params.channel})`,
-      confidenceScore: 90,
+      confidenceScore: 92,
       success: true,
       timestamp: new Date().toISOString(),
     });
-    return {
-      subject: parsed.subject || `Idea for ${params.targetName}`,
-      body: parsed.body || '',
-    };
+    return result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gemini pitch generation failed';
     recordProviderUsage('gemini', false, 0, msg, { endpoint: 'generatePitchWithGemini' });

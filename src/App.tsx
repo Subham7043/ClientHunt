@@ -53,7 +53,7 @@ import {
 import { MessagingPanel } from './components/MessagingPanel';
 import { BusinessDashboard } from './components/BusinessDashboard';
 import { AdminDashboard } from './components/AdminDashboard';
-import type { BusinessLead } from './types/domain';
+import type { BusinessLead, PitchTarget } from './types/domain';
 
 function AppRouter() {
   const { firebaseUser, account, isAdmin, loading, needsOnboarding } = useAuth();
@@ -68,11 +68,7 @@ function AppRouter() {
   const [freelancerTab, setFreelancerTab] = useState('overview');
   const [studentTab, setStudentTab] = useState<ScholarshipSection>('overview');
   const [activeAnalysisLead, setActiveAnalysisLead] = useState<BusinessLead | null>(null);
-  const [activePitchTarget, setActivePitchTarget] = useState<{
-    name: string;
-    context: string;
-    service?: string;
-  } | null>(null);
+  const [activePitchTarget, setActivePitchTarget] = useState<PitchTarget | null>(null);
 
   const [adminViewMode, setAdminViewMode] = useState(false);
   const [adminInitialTab, setAdminInitialTab] = useState('overview');

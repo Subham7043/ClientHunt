@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Flag,
+  Lightbulb,
   MapPin,
   RefreshCw,
   Save,
@@ -27,6 +29,10 @@ import type {
   LeadAnalysis,
   PitchChannel,
   PitchDraft,
+  PitchGenerationResult,
+  PitchLanguage,
+  PitchTarget,
+  PitchTargetDetails,
   PitchTone,
 } from '../types/domain';
 import { LeafletMap } from './LeafletMap';
@@ -47,21 +53,30 @@ export function BusinessExplorerView({
     e.preventDefault();
     setLoading(true);
     try {
-      const data = await apiFetch<{ leads: BusinessLead[] }>('/api/discovery/businesses', {
+      const data = await apiFetch<{
+        leads: BusinessLead[];
+        newlyFetchedLeads?: BusinessLead[];
+      }>('/api/discovery/businesses', {
         method: 'POST',
         body: JSON.stringify({
           query: search || 'Business',
           country: 'India',
-          state: 'Rajasthan',
+          state: '',
           city: city || 'Jaipur',
           category: search || 'Businesses',
           service: 'Digital Presence',
           includeOsm: true,
+          includePhotos: false,
+          resultLimit: 25,
         }),
       });
-      if (data.leads && data.leads.length > 0) {
-        setLeads(data.leads);
-        toast(`Plotted ${data.leads.length} businesses in ${city}`, 'success');
+      const freshLeads =
+        data.newlyFetchedLeads && data.newlyFetchedLeads.length > 0
+          ? data.newlyFetchedLeads
+          : data.leads || [];
+      if (freshLeads.length > 0) {
+        setLeads(freshLeads);
+        toast(`Plotted ${freshLeads.length} businesses in ${city}`, 'success');
       } else {
         toast('No live coordinates returned for this query', 'info');
       }
@@ -174,7 +189,7 @@ export function AiLeadAnalyzerView({
   onPitchLead,
 }: {
   initialLead: BusinessLead | null;
-  onPitchLead: (target: { name: string; context: string; service?: string }) => void;
+  onPitchLead: (target: PitchTarget) => void;
 }) {
   const { firebaseUser, freelancerProfile } = useAuth();
   const { toast } = useToast();
@@ -473,6 +488,23 @@ export function AiLeadAnalyzerView({
                       name: analysis.businessName,
                       context: `${analysis.onlinePresenceSummary} ${analysis.aiRecommendation}`,
                       service,
+                      details: {
+                        category: selectedLead.category,
+                        location: selectedLead.location,
+                        address: selectedLead.address,
+                        website: selectedLead.website,
+                        instagramUrl: selectedLead.instagramUrl,
+                        publicPhone: selectedLead.publicPhone,
+                        publicEmail: selectedLead.publicEmail,
+                        openingHours: selectedLead.openingHours,
+                        rating: selectedLead.rating,
+                        reviewCount: selectedLead.reviewCount,
+                        photoCount: selectedLead.photos?.length || (selectedLead.mainPhoto ? 1 : 0),
+                        source: selectedLead.source,
+                        suggestedServices: selectedLead.suggestedServices,
+                        improvementAreas: analysis.improvementAreas,
+                        potentialOpportunities: analysis.potentialOpportunities,
+                      },
                     })
                   }
                   className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
@@ -497,15 +529,25 @@ export function AiLeadAnalyzerView({
 export function AiPitchGeneratorView({
   initialTarget,
 }: {
-  initialTarget: { name: string; context: string; service?: string } | null;
+  initialTarget: PitchTarget | null;
 }) {
   const { firebaseUser, freelancerProfile } = useAuth();
   const { toast } = useToast();
 
   const [targetName, setTargetName] = useState(initialTarget?.name || 'Amber Spice Courtyard');
+  const [targetLocation, setTargetLocation] = useState(
+    initialTarget?.details?.location || initialTarget?.details?.address || 'C-Scheme, Jaipur'
+  );
+  const [targetCategory, setTargetCategory] = useState(
+    initialTarget?.details?.category || 'Restaurant & Cafe'
+  );
+  const [targetWebsite, setTargetWebsite] = useState(initialTarget?.details?.website || '');
   const [targetContext, setTargetContext] = useState(
     initialTarget?.context ||
-      'C-Scheme Jaipur restaurant with a static menu website and no active Instagram Reels video channel.'
+      'C-Scheme Jaipur restaurant with a static menu website, no online table booking, and no active Instagram Reels video channel.'
+  );
+  const [extraDetails, setExtraDetails] = useState<PitchTargetDetails>(
+    initialTarget?.details || {}
   );
   const [service, setService] = useState(
     initialTarget?.service || freelancerProfile?.services?.[0] || 'Social Media Management'
@@ -517,19 +559,146 @@ export function AiPitchGeneratorView({
     freelancerProfile?.portfolioLinks?.[0] || freelancerProfile?.website || ''
   );
   const [channel, setChannel] = useState<PitchChannel>('Email');
-  const [tone, setTone] = useState<PitchTone>('Professional');
+  const [tone, setTone] = useState<PitchTone>('Personalized');
+  const [language, setLanguage] = useState<PitchLanguage>('English');
 
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
+  const [pitchInsights, setPitchInsights] = useState<{
+    businessSummary: string;
+    gapsIdentified: string[];
+    whatWeCanProvide: string[];
+    pitchAngle: string;
+  } | null>(null);
   const [generating, setGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [savedDrafts, setSavedDrafts] = useState<PitchDraft[]>([]);
+  const lastAutoGeneratedKeyRef = useRef<string | null>(null);
+
+  const runPitchGeneration = useCallback(
+    async (overrides?: {
+      name?: string;
+      context?: string;
+      location?: string;
+      category?: string;
+      website?: string;
+      details?: PitchTargetDetails;
+      service?: string;
+      channel?: PitchChannel;
+      tone?: PitchTone;
+      language?: PitchLanguage;
+      silent?: boolean;
+    }) => {
+      const effectiveName = (overrides?.name ?? targetName).trim();
+      const effectiveService = (overrides?.service ?? service).trim();
+      if (!effectiveName || !effectiveService) {
+        if (!overrides?.silent) {
+          toast('Please enter both target business name and your service.', 'error');
+        }
+        return;
+      }
+
+      const mergedDetails: PitchTargetDetails = {
+        ...(overrides?.details ?? extraDetails),
+        location: (overrides?.location ?? targetLocation).trim() || undefined,
+        category: (overrides?.category ?? targetCategory).trim() || undefined,
+        website: (overrides?.website ?? targetWebsite).trim() || undefined,
+      };
+
+      setGenerating(true);
+      try {
+        const res = await apiFetch<PitchGenerationResult>('/api/ai/generate-pitch', {
+          method: 'POST',
+          body: JSON.stringify({
+            targetName: effectiveName,
+            targetContext: overrides?.context ?? targetContext,
+            targetDetails: mergedDetails,
+            service: effectiveService,
+            skills: skills.split(',').map((s) => s.trim()).filter(Boolean),
+            portfolioLink,
+            freelancerName: freelancerProfile?.fullName || '',
+            freelancerHeadline: freelancerProfile?.headline || '',
+            freelancerBio: freelancerProfile?.description || '',
+            channel: overrides?.channel ?? channel,
+            tone: overrides?.tone ?? tone,
+            language: overrides?.language ?? language,
+          }),
+        });
+
+        const cleanBody = (res.body || '').trim();
+        if (!cleanBody) {
+          throw new Error('Gemini returned an empty message body. Please try again.');
+        }
+
+        setSubject(res.subject || `Growth idea for ${effectiveName}`);
+        setBody(cleanBody);
+        setPitchInsights({
+          businessSummary: res.businessSummary || '',
+          gapsIdentified: Array.isArray(res.gapsIdentified) ? res.gapsIdentified : [],
+          whatWeCanProvide: Array.isArray(res.whatWeCanProvide) ? res.whatWeCanProvide : [],
+          pitchAngle: res.pitchAngle || '',
+        });
+        if (!overrides?.silent) {
+          toast('Gemini analyzed gaps & drafted personalized pitch', 'success');
+        }
+      } catch (err) {
+        toast('Pitch generation failed', 'error', err instanceof Error ? err.message : undefined);
+      } finally {
+        setGenerating(false);
+      }
+    },
+    [
+      targetName,
+      targetLocation,
+      targetCategory,
+      targetWebsite,
+      targetContext,
+      extraDetails,
+      service,
+      skills,
+      portfolioLink,
+      freelancerProfile,
+      channel,
+      tone,
+      language,
+      toast,
+    ]
+  );
 
   useEffect(() => {
-    if (initialTarget) {
-      setTargetName(initialTarget.name);
-      setTargetContext(initialTarget.context);
-      if (initialTarget.service) setService(initialTarget.service);
+    if (!initialTarget) return;
+    const nextName = initialTarget.name;
+    const nextContext = initialTarget.context;
+    const nextLocation = initialTarget.details?.location || initialTarget.details?.address || '';
+    const nextCategory = initialTarget.details?.category || '';
+    const nextWebsite = initialTarget.details?.website || '';
+    const nextDetails = initialTarget.details || {};
+    const nextService = initialTarget.service || freelancerProfile?.services?.[0] || service;
+
+    setTargetName(nextName);
+    setTargetContext(nextContext);
+    setTargetLocation(nextLocation);
+    setTargetCategory(nextCategory);
+    setTargetWebsite(nextWebsite);
+    setExtraDetails(nextDetails);
+    if (initialTarget.service) setService(initialTarget.service);
+
+    const targetSignature = `${nextName}::${nextLocation}::${nextService}::${nextContext.slice(0, 80)}`;
+    if (lastAutoGeneratedKeyRef.current !== targetSignature) {
+      lastAutoGeneratedKeyRef.current = targetSignature;
+      setSubject('');
+      setBody('');
+      setPitchInsights(null);
+      void runPitchGeneration({
+        name: nextName,
+        context: nextContext,
+        location: nextLocation,
+        category: nextCategory,
+        website: nextWebsite,
+        details: nextDetails,
+        service: nextService,
+        silent: true,
+      });
     }
   }, [initialTarget]);
 
@@ -548,28 +717,7 @@ export function AiPitchGeneratorView({
 
   const generate = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    setGenerating(true);
-    try {
-      const res = await apiFetch<{ subject: string; body: string }>('/api/ai/generate-pitch', {
-        method: 'POST',
-        body: JSON.stringify({
-          targetName,
-          targetContext,
-          service,
-          skills: skills.split(',').map((s) => s.trim()).filter(Boolean),
-          portfolioLink,
-          channel,
-          tone,
-        }),
-      });
-      setSubject(res.subject || '');
-      setBody(res.body || '');
-      toast('Personalized pitch drafted', 'success');
-    } catch (err) {
-      toast('Pitch generation failed', 'error', err instanceof Error ? err.message : undefined);
-    } finally {
-      setGenerating(false);
-    }
+    await runPitchGeneration();
   };
 
   const handleCopy = async () => {
@@ -605,7 +753,7 @@ export function AiPitchGeneratorView({
       <div>
         <h1 className="text-2xl font-bold text-[#0B1221] dark:text-white">AI Pitch Generator</h1>
         <p className="text-sm text-slate-600 dark:text-slate-300 mt-0.5">
-          Drafts tailored messages for manual review and sending. ClientHunt AI never sends unsolicited mass outreach automatically.
+          Gemini analyzes the business location, online footprint, and missing gaps, then crafts a tailored pitch explaining exactly what you can deliver.
         </p>
       </div>
 
@@ -615,10 +763,55 @@ export function AiPitchGeneratorView({
             <label className="block text-xs font-medium mb-1">Business or Opportunity Name *</label>
             <input required value={targetName} onChange={(e) => setTargetName(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
           </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium mb-1">City / Place / Area</label>
+              <input value={targetLocation} onChange={(e) => setTargetLocation(e.target.value)} placeholder="e.g. C-Scheme, Jaipur" className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Category / Industry</label>
+              <input value={targetCategory} onChange={(e) => setTargetCategory(e.target.value)} placeholder="e.g. Restaurant, Hotel, Dental" className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
+            </div>
+          </div>
+
           <div>
-            <label className="block text-xs font-medium mb-1">Verified Observation / Context *</label>
+            <label className="block text-xs font-medium mb-1">Business Website (leave blank if none)</label>
+            <input value={targetWebsite} onChange={(e) => setTargetWebsite(e.target.value)} placeholder="https://example.com or empty if missing" className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
+          </div>
+
+          {(typeof extraDetails.rating === 'number' ||
+            extraDetails.instagramUrl ||
+            extraDetails.publicPhone ||
+            extraDetails.classification) && (
+            <div className="flex flex-wrap gap-1.5 text-[11px] bg-slate-50 dark:bg-[#0B1221] p-2.5 rounded-xl border border-slate-100 dark:border-slate-800">
+              {typeof extraDetails.rating === 'number' && (
+                <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-medium">
+                  ★ {extraDetails.rating.toFixed(1)} ({extraDetails.reviewCount ?? 0} reviews)
+                </span>
+              )}
+              {extraDetails.instagramUrl ? (
+                <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-medium">
+                  Instagram Listed
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-medium">
+                  No Instagram Listed
+                </span>
+              )}
+              {extraDetails.classification && (
+                <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium">
+                  {extraDetails.classification}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium mb-1">Verified Details & Observations *</label>
             <textarea required rows={3} value={targetContext} onChange={(e) => setTargetContext(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
           </div>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium mb-1">Your Service *</label>
@@ -634,6 +827,7 @@ export function AiPitchGeneratorView({
               </select>
             </div>
           </div>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium mb-1">Tone</label>
@@ -646,25 +840,84 @@ export function AiPitchGeneratorView({
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">Portfolio URL</label>
-              <input value={portfolioLink} onChange={(e) => setPortfolioLink(e.target.value)} placeholder="https://" className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
+              <label className="block text-xs font-medium mb-1">Language</label>
+              <select value={language} onChange={(e) => setLanguage(e.target.value as PitchLanguage)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm">
+                <option value="English">English</option>
+                <option value="Hinglish">Hinglish (Hindi + English)</option>
+                <option value="Hindi">Hindi</option>
+              </select>
             </div>
           </div>
+
+          <div>
+            <label className="block text-xs font-medium mb-1">Portfolio URL</label>
+            <input value={portfolioLink} onChange={(e) => setPortfolioLink(e.target.value)} placeholder="https://" className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
+          </div>
+
           <div>
             <label className="block text-xs font-medium mb-1">Relevant Skills</label>
             <input value={skills} onChange={(e) => setSkills(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm" />
           </div>
+
           <button
             type="submit"
             disabled={generating}
             className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
           >
             <Sparkles className="w-4 h-4" />
-            {generating ? 'Drafting Pitch...' : 'Generate Pitch'}
+            {generating ? 'Analyzing & Drafting Pitch...' : 'Analyze Gaps & Generate Pitch'}
           </button>
         </form>
 
         <div className="lg:col-span-7 space-y-5">
+          {pitchInsights && (
+            <div className="rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-[#101B33] p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                    Gemini Gap &amp; Solution Analysis
+                  </p>
+                  <p className="text-sm text-slate-700 dark:text-slate-200 mt-1 leading-relaxed">
+                    {pitchInsights.businessSummary}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div className="rounded-xl bg-white dark:bg-[#0B1221] border border-amber-200/70 dark:border-amber-900/40 p-3.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400 mb-2">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Missing / Improvement Areas
+                  </div>
+                  <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300 list-disc pl-4">
+                    {pitchInsights.gapsIdentified.map((gap, idx) => (
+                      <li key={idx}>{gap}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="rounded-xl bg-white dark:bg-[#0B1221] border border-emerald-200/70 dark:border-emerald-900/40 p-3.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400 mb-2">
+                    <Lightbulb className="w-3.5 h-3.5" />
+                    What You Can Provide
+                  </div>
+                  <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300 list-disc pl-4">
+                    {pitchInsights.whatWeCanProvide.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+
+              {pitchInsights.pitchAngle && (
+                <p className="text-xs text-slate-600 dark:text-slate-300 bg-white/80 dark:bg-[#0B1221]/80 px-3 py-2 rounded-lg border border-slate-200/70 dark:border-slate-800">
+                  <strong className="text-slate-800 dark:text-slate-100">Core Pitch Angle:</strong>{' '}
+                  {pitchInsights.pitchAngle}
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111A2E] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-[#0B1221] dark:text-white">Editable Outreach Draft ({channel})</h2>
@@ -673,9 +926,9 @@ export function AiPitchGeneratorView({
                   type="button"
                   onClick={() => generate()}
                   disabled={generating}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" /> Regenerate
+                  <RefreshCw className={`w-3.5 h-3.5 ${generating ? 'animate-spin' : ''}`} /> Regenerate
                 </button>
                 <button
                   type="button"
@@ -703,7 +956,7 @@ export function AiPitchGeneratorView({
                 <input
                   value={subject}
                   onChange={(e) => setSubject(e.target.value)}
-                  placeholder="Subject line will appear here..."
+                  placeholder={generating ? 'Generating tailored subject line...' : 'Subject line will appear here...'}
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm"
                 />
               </div>
@@ -712,10 +965,14 @@ export function AiPitchGeneratorView({
             <div>
               <label className="block text-xs text-slate-500 mb-1">Message Body</label>
               <textarea
-                rows={10}
+                rows={12}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder="Click Generate Pitch to create an evidence-backed personalized message..."
+                placeholder={
+                  generating
+                    ? 'Gemini is analyzing business details, location & gaps and writing your message body...'
+                    : 'Click "Analyze Gaps & Generate Pitch" to create a personalized message body...'
+                }
                 className="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1221] text-sm leading-relaxed"
               />
             </div>

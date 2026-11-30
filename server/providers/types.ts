@@ -275,7 +275,6 @@ export function isBudgetCapReached(): boolean {
 export function getProviderKey(id: ProviderId): string {
   const state = providerStates[id];
   if (id === 'openstreetmap') return 'PUBLIC_OSM';
-  if (id === 'gemini') return (process.env.GEMINI_API_KEY || '').trim();
   if (state.runtimeKeyOverride && state.runtimeKeyOverride.trim()) {
     return state.runtimeKeyOverride.trim();
   }

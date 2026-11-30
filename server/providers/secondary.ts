@@ -38,7 +38,8 @@ export async function searchOpenStreetMapBusinesses(params: {
   }
   lastOsmCallMs = Date.now();
 
-  const searchQ = [params.query || params.category, params.city, params.state, params.country]
+  const rawTerm = (params.query || params.category || 'Cafe').split(/\band\b|&|,/i)[0].trim();
+  const searchQ = [rawTerm, params.city, params.state, params.country]
     .filter(Boolean)
     .join(', ');
   const url = new URL('https://nominatim.openstreetmap.org/search');

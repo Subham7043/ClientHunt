@@ -76,6 +76,7 @@ import {
   getAllProviderHealth,
   getApiBudgetConfig,
   getCachedResult,
+  getEffectiveProviderKey,
   getFailedRequestLogs,
   isProviderConfigured,
   isProviderEnabled,
@@ -452,12 +453,15 @@ async function startServer() {
 
       // Bounded initial photo hydration: retrieve small initial photo previews for up to 6 top results with dataId
       // Failures are strictly non-fatal so business search results always load cleanly.
+      const hasPhotosKey = Boolean(
+        getEffectiveProviderKey('google_maps_photos', ['google_maps_places', 'google_maps_search', 'scrapingdog']).key
+      );
       const shouldHydrateInitialPhotos =
         includePhotos !== false &&
         !fetchMore &&
         !controller.signal.aborted &&
         isProviderEnabled('google_maps_photos') &&
-        isProviderConfigured('google_maps_photos');
+        hasPhotosKey;
 
       if (shouldHydrateInitialPhotos) {
         const candidates = deduped.results
@@ -468,40 +472,50 @@ async function startServer() {
           updateManagedRun(runId, {
             currentStep: `Retrieving initial business photos (${candidates.length} places)...`,
           });
-          await runBounded(
-            candidates,
-            3,
-            async (lead) => {
-              if (controller.signal.aborted || !lead.dataId) return;
-              try {
-                const photoRes = await fetchGoogleMapsPhotos({
-                  dataId: lead.dataId,
-                  signal: controller.signal,
-                });
-                requestsSent += photoRes.requestsSent;
-                estimatedCreditsConsumed += photoRes.estimatedCredits;
-                if (photoRes.photos.length > 0) {
-                  sourcesUsed.add('Google Maps Photos');
-                  const previewPhotos = photoRes.photos.slice(0, 6);
-                  lead.mainPhoto =
-                    lead.mainPhoto ||
-                    previewPhotos[0]?.thumbnailUrl ||
-                    previewPhotos[0]?.imageUrl;
-                  lead.photos = previewPhotos;
-                  lead.photoCount = photoRes.totalPhotos ?? photoRes.photos.length;
-                  lead.photoCategories = photoRes.categories;
-                  lead.photosNextPageToken = photoRes.nextPageToken;
-                  lead.photosLoaded = true;
-                  lead.photosFetchedAt = new Date().toISOString();
-                } else if (photoRes.error) {
-                  lead.photosError = photoRes.error;
+          const photoTimeoutController = new AbortController();
+          const photoTimer = setTimeout(() => photoTimeoutController.abort(), 12000);
+          const onUserCancel = () => photoTimeoutController.abort();
+          controller.signal.addEventListener('abort', onUserCancel, { once: true });
+
+          try {
+            await runBounded(
+              candidates,
+              3,
+              async (lead) => {
+                if (photoTimeoutController.signal.aborted || !lead.dataId) return;
+                try {
+                  const photoRes = await fetchGoogleMapsPhotos({
+                    dataId: lead.dataId,
+                    signal: photoTimeoutController.signal,
+                  });
+                  requestsSent += photoRes.requestsSent;
+                  estimatedCreditsConsumed += photoRes.estimatedCredits;
+                  if (photoRes.photos.length > 0) {
+                    sourcesUsed.add('Google Maps Photos');
+                    const previewPhotos = photoRes.photos.slice(0, 6);
+                    lead.mainPhoto =
+                      lead.mainPhoto ||
+                      previewPhotos[0]?.thumbnailUrl ||
+                      previewPhotos[0]?.imageUrl;
+                    lead.photos = previewPhotos;
+                    lead.photoCount = photoRes.totalPhotos ?? photoRes.photos.length;
+                    lead.photoCategories = photoRes.categories;
+                    lead.photosNextPageToken = photoRes.nextPageToken;
+                    lead.photosLoaded = true;
+                    lead.photosFetchedAt = new Date().toISOString();
+                  } else if (photoRes.error) {
+                    lead.photosError = photoRes.error;
+                  }
+                } catch {
+                  // Non-fatal: business lead still displays normally
                 }
-              } catch {
-                // Non-fatal: business lead still displays normally
-              }
-            },
-            controller.signal
-          );
+              },
+              photoTimeoutController.signal
+            );
+          } finally {
+            clearTimeout(photoTimer);
+            controller.signal.removeEventListener('abort', onUserCancel);
+          }
         }
       }
 
@@ -599,7 +613,10 @@ async function startServer() {
       if (result.enriched && leadId) {
         patchStoredBusinessLead(req.user!.uid, String(leadId), result.enriched);
       }
-      res.json(result);
+      res.json({
+        ...result,
+        details: result.enriched,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Places enrichment failed.',
@@ -1728,11 +1745,16 @@ async function startServer() {
       const {
         targetName,
         targetContext,
+        targetDetails,
         service,
         skills = [],
         portfolioLink = '',
+        freelancerName = '',
+        freelancerHeadline = '',
+        freelancerBio = '',
         channel = 'Email',
         tone = 'Professional',
+        language = 'English',
       } = req.body || {};
 
       if (!targetName || !service) {
@@ -1742,12 +1764,17 @@ async function startServer() {
 
       const draft = await generatePitchWithGemini({
         targetName: String(targetName).slice(0, 200),
-        targetContext: String(targetContext || '').slice(0, 2000),
+        targetContext: String(targetContext || '').slice(0, 2500),
+        targetDetails: targetDetails && typeof targetDetails === 'object' ? targetDetails : undefined,
         service: String(service).slice(0, 120),
         skills: Array.isArray(skills) ? skills.map(String).slice(0, 15) : [],
         portfolioLink: String(portfolioLink).slice(0, 400),
+        freelancerName: String(freelancerName || '').slice(0, 120),
+        freelancerHeadline: String(freelancerHeadline || '').slice(0, 200),
+        freelancerBio: String(freelancerBio || '').slice(0, 600),
         channel,
         tone,
+        language,
       });
       res.json(draft);
     } catch (err) {

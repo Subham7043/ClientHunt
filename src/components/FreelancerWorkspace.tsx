@@ -33,6 +33,7 @@ import {
   type MarketplaceProject,
   type NotificationPreference,
   type PitchDraft,
+  type PitchTarget,
   type ProjectProposal,
   type SavedLead,
 } from '../types/domain';
@@ -221,7 +222,7 @@ export function FreelancerOverview({
 export function SavedLeadsView({
   onPitchTarget,
 }: {
-  onPitchTarget: (target: { name: string; context: string; service?: string }) => void;
+  onPitchTarget: (target: PitchTarget) => void;
 }) {
   const { firebaseUser } = useAuth();
   const { toast, confirm } = useToast();
@@ -323,8 +324,19 @@ export function SavedLeadsView({
                   onClick={() =>
                     onPitchTarget({
                       name: item.businessName,
-                      context: `${item.category} in ${item.location}.`,
+                      context: `${item.category} in ${item.location}. ${
+                        item.website ? `Website: ${item.website}. ` : 'No website listed. '
+                      }${item.notes ? `Notes: ${item.notes}` : ''}`,
                       service: item.suggestedServices?.[0],
+                      details: {
+                        category: item.category,
+                        location: item.location,
+                        website: item.website,
+                        publicPhone: item.publicPhone,
+                        publicEmail: item.publicEmail,
+                        source: item.source,
+                        suggestedServices: item.suggestedServices,
+                      },
                     })
                   }
                   className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"

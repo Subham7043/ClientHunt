@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import L from 'leaflet';
 import type { BusinessLead } from '../types/domain';
 
@@ -11,20 +11,42 @@ interface LeafletMapProps {
 export function LeafletMap({ leads, onSelectLead, heightClass = 'h-[420px]' }: LeafletMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-
-  const mappable = leads.filter(
-    (l) => typeof l.latitude === 'number' && typeof l.longitude === 'number' && Number.isFinite(l.latitude) && Number.isFinite(l.longitude)
-  );
+  const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const onSelectLeadRef = useRef(onSelectLead);
 
   useEffect(() => {
-    if (!containerRef.current) return;
+    onSelectLeadRef.current = onSelectLead;
+  }, [onSelectLead]);
+
+  const mappable = useMemo(
+    () =>
+      leads.filter(
+        (l) =>
+          typeof l.latitude === 'number' &&
+          typeof l.longitude === 'number' &&
+          Number.isFinite(l.latitude) &&
+          Number.isFinite(l.longitude)
+      ),
+    [leads]
+  );
+
+  // Clean up dead map instance if container unmounts (e.g., when mappable drops to 0)
+  useEffect(() => {
+    if (mappable.length === 0) {
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+        layerGroupRef.current = null;
+      }
+      return;
+    }
+
+    const containerEl = containerRef.current;
+    if (!containerEl) return;
 
     if (!mapRef.current) {
-      const initialCenter: [number, number] = mappable.length > 0
-        ? [mappable[0].latitude!, mappable[0].longitude!]
-        : [26.9124, 75.7873]; // Jaipur default coordinates
-
-      mapRef.current = L.map(containerRef.current, {
+      const initialCenter: [number, number] = [mappable[0].latitude!, mappable[0].longitude!];
+      const map = L.map(containerEl, {
         center: initialCenter,
         zoom: 12,
         scrollWheelZoom: false,
@@ -33,58 +55,103 @@ export function LeafletMap({ leads, onSelectLead, heightClass = 'h-[420px]' }: L
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         attribution: '&copy; OpenStreetMap contributors',
         maxZoom: 19,
-      }).addTo(mapRef.current);
+      }).addTo(map);
+
+      layerGroupRef.current = L.layerGroup().addTo(map);
+      mapRef.current = map;
+
+      // Ensure Leaflet recalculates tile bounds after layout paint
+      requestAnimationFrame(() => {
+        map.invalidateSize();
+      });
     }
 
     const map = mapRef.current;
-    // Clear existing circleMarkers
-    map.eachLayer((layer) => {
-      if (layer instanceof L.CircleMarker) {
-        map.removeLayer(layer);
+    const layerGroup = layerGroupRef.current;
+    if (!map || !layerGroup) return;
+
+    layerGroup.clearLayers();
+    const bounds = L.latLngBounds([]);
+
+    mappable.forEach((lead) => {
+      const latlng: [number, number] = [lead.latitude!, lead.longitude!];
+      bounds.extend(latlng);
+
+      const marker = L.circleMarker(latlng, {
+        radius: 8,
+        fillColor: lead.isDemo ? '#7C3AED' : '#2563EB',
+        color: '#FFFFFF',
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.92,
+      });
+
+      const esc = (val: string) =>
+        val
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+
+      const safeName = esc(lead.businessName);
+      const safeCat = esc(lead.category);
+      const safeLoc = esc(lead.address || lead.location);
+      const ratingLine =
+        lead.rating != null
+          ? `<div style="font-size:11px;color:#b45309;margin-top:3px">★ ${lead.rating.toFixed(1)} (${lead.reviewCount ?? 0} reviews)</div>`
+          : '';
+
+      const popupEl = document.createElement('div');
+      popupEl.style.minWidth = '200px';
+      popupEl.style.fontFamily = 'sans-serif';
+      popupEl.innerHTML = `
+        <div style="font-weight:700;font-size:13px;color:#0f172a;margin-bottom:2px">${safeName}</div>
+        <div style="font-size:11px;color:#475569;margin-bottom:4px">${safeCat} · Score ${lead.opportunityScore}/100</div>
+        <div style="font-size:11px;color:#64748b">${safeLoc}</div>
+        ${ratingLine}
+      `;
+
+      if (onSelectLeadRef.current) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'View Details & Photos';
+        btn.style.cssText =
+          'margin-top:8px;padding:5px 10px;border-radius:6px;background:#2563eb;color:#ffffff;font-size:11px;font-weight:600;border:none;cursor:pointer;width:100%';
+        btn.addEventListener('click', () => {
+          onSelectLeadRef.current?.(lead);
+        });
+        popupEl.appendChild(btn);
       }
+
+      marker.bindPopup(popupEl);
+      marker.addTo(layerGroup);
     });
 
-    if (mappable.length > 0) {
-      const bounds = L.latLngBounds([]);
-      mappable.forEach((lead) => {
-        const latlng: [number, number] = [lead.latitude!, lead.longitude!];
-        bounds.extend(latlng);
-        const marker = L.circleMarker(latlng, {
-          radius: 8,
-          fillColor: lead.isDemo ? '#7C3AED' : '#2563EB',
-          color: '#FFFFFF',
-          weight: 2,
-          opacity: 1,
-          fillOpacity: 0.92,
-        }).addTo(map);
-
-        const safeName = lead.businessName.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const safeCat = lead.category.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const safeLoc = (lead.address || lead.location).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-        marker.bindPopup(
-          `<div style="min-width:180px;font-family:sans-serif">
-            <div style="font-weight:700;font-size:13px;color:#0f172a;margin-bottom:2px">${safeName}</div>
-            <div style="font-size:11px;color:#475569;margin-bottom:4px">${safeCat} · Score ${lead.opportunityScore}/100</div>
-            <div style="font-size:11px;color:#64748b">${safeLoc}</div>
-          </div>`
-        );
-
-        if (onSelectLead) {
-          marker.on('click', () => onSelectLead(lead));
-        }
-      });
-      if (bounds.isValid()) {
-        map.fitBounds(bounds, { padding: [36, 36], maxZoom: 14 });
-      }
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [36, 36], maxZoom: 14 });
     }
-  }, [mappable, onSelectLead]);
+    setTimeout(() => {
+      map.invalidateSize();
+    }, 120);
+  }, [mappable]);
+
+  // Keep tiles crisp when container resizes
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      mapRef.current?.invalidateSize();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [mappable.length]);
 
   useEffect(() => {
     return () => {
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
+        layerGroupRef.current = null;
       }
     };
   }, []);
@@ -96,7 +163,7 @@ export function LeafletMap({ leads, onSelectLead, heightClass = 'h-[420px]' }: L
           No businesses with verified coordinates in the current view
         </p>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md">
-          ClientHunt AI never invents geographic coordinates. Run a discovery search with Scrapingdog Maps or OpenStreetMap to plot real business pins.
+          ClientHunt AI never invents geographic coordinates. Run a discovery search with Google Maps Search or OpenStreetMap to plot real business pins.
         </p>
       </div>
     );
@@ -106,10 +173,10 @@ export function LeafletMap({ leads, onSelectLead, heightClass = 'h-[420px]' }: L
     <div className="space-y-2">
       <div
         ref={containerRef}
-        className={`${heightClass} w-full rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden`}
+        className={`${heightClass} w-full rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-100 dark:bg-[#0B1221]`}
       />
       <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-        Showing {mappable.length} of {leads.length} businesses with verified OpenStreetMap / GPS coordinates.
+        Showing {mappable.length} of {leads.length} businesses with verified GPS coordinates. Click any pin for details and photos.
       </p>
     </div>
   );

@@ -595,6 +595,46 @@ export type PitchTone =
   | 'Short and Direct'
   | 'Personalized'
   | 'Persuasive but Respectful';
+export type PitchLanguage = 'English' | 'Hinglish' | 'Hindi';
+
+export interface PitchTargetDetails {
+  category?: string;
+  location?: string;
+  address?: string;
+  website?: string;
+  instagramUrl?: string;
+  publicPhone?: string;
+  publicEmail?: string;
+  openingHours?: string | string[];
+  rating?: number;
+  reviewCount?: number;
+  photoCount?: number;
+  source?: string;
+  suggestedServices?: string[];
+  aiExplanation?: string;
+  improvementAreas?: string[];
+  potentialOpportunities?: string[];
+  classification?: string;
+  skillsRequired?: string[];
+  budget?: string;
+  workMode?: string;
+}
+
+export interface PitchTarget {
+  name: string;
+  context: string;
+  service?: string;
+  details?: PitchTargetDetails;
+}
+
+export interface PitchGenerationResult {
+  subject: string;
+  body: string;
+  businessSummary: string;
+  gapsIdentified: string[];
+  whatWeCanProvide: string[];
+  pitchAngle: string;
+}
 
 export interface PitchDraft {
   id: string;
